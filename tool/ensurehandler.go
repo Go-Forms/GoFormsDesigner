@@ -5,9 +5,6 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
-	"os"
-	"path/filepath"
-	"sort"
 	"strconv"
 	"strings"
 )
@@ -36,144 +33,92 @@ const noParams = "none"
 // that the alphabetically first non-designer .go file; if the directory has
 // no other .go file at all, create the counterpart file from scratch.
 func ensureHandler(designerPath, receiverType, recvVar, method, paramType string) (*EnsureHandlerResult, error) {
-	dir := filepath.Dir(designerPath)
-	base := filepath.Base(designerPath)
-	pairedName := strings.TrimSuffix(base, "-designer.go") + ".go"
-	pairedPath := filepath.Join(dir, pairedName)
-
-	target, fileCreated, err := pickTargetFile(dir, pairedPath, designerPath, receiverType)
+	b := sourceBatch{}
+	result, err := b.ensureHandler(designerPath, receiverType, recvVar, method, paramType)
 	if err != nil {
 		return nil, err
 	}
+	return result, commitChanges(b.changes())
+}
 
-	if !fileCreated {
-		if line, ok, err := findMethod(target, receiverType, method); err != nil {
-			return nil, err
-		} else if ok {
-			return &EnsureHandlerResult{File: target, Method: method, AlreadyExisted: true, Line: line}, nil
-		}
+func (b sourceBatch) ensureHandler(designerPath, receiverType, recvVar, method, paramType string) (*EnsureHandlerResult, error) {
+	if !token.IsIdentifier(method) || method == "_" {
+		return nil, fmt.Errorf("invalid Go method name %q", method)
 	}
-
-	line, err := appendStub(target, fileCreated, designerPath, receiverType, recvVar, method, paramType)
+	sources, err := b.formSources(designerPath, receiverType)
 	if err != nil {
 		return nil, err
 	}
-	return &EnsureHandlerResult{File: target, Method: method, Created: true, FileCreated: fileCreated, Line: line}, nil
-}
-
-// pickTargetFile returns the file to write the stub into, and whether it
-// still needs to be created from scratch.
-func pickTargetFile(dir, pairedPath, designerPath, receiverType string) (string, bool, error) {
-	if _, err := os.Stat(pairedPath); err == nil {
-		return pairedPath, false, nil
-	}
-
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return "", false, fmt.Errorf("read dir %s: %w", dir, err)
-	}
-	var candidates []string
-	for _, e := range entries {
-		if e.IsDir() {
-			continue
+	paired := strings.TrimSuffix(designerPath, "-designer.go") + ".go"
+	var target *sourceChange
+	for _, src := range sources {
+		if !src.generated && (src.file.File == paired || (target == nil && len(src.methods) > 0)) {
+			target = src.file
 		}
-		name := e.Name()
-		if !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "-designer.go") {
-			continue
-		}
-		full := filepath.Join(dir, name)
-		if full == designerPath {
-			continue
-		}
-		candidates = append(candidates, full)
-	}
-	if len(candidates) == 0 {
-		return pairedPath, true, nil // nothing else around: create the natural counterpart
-	}
-
-	for _, c := range candidates {
-		if declaresReceiver(c, receiverType) {
-			return c, false, nil
-		}
-	}
-	sort.Strings(candidates)
-	return candidates[0], false, nil
-}
-
-func declaresReceiver(path, receiverType string) bool {
-	fset := token.NewFileSet()
-	f, err := parser.ParseFile(fset, path, nil, 0)
-	if err != nil {
-		return false
-	}
-	for _, decl := range f.Decls {
-		fd, ok := decl.(*ast.FuncDecl)
-		if !ok || fd.Recv == nil || len(fd.Recv.List) != 1 {
-			continue
-		}
-		if se, ok := fd.Recv.List[0].Type.(*ast.StarExpr); ok {
-			if id, ok := se.X.(*ast.Ident); ok && id.Name == receiverType {
-				return true
+		for _, fd := range src.methods {
+			if fd.Name.Name == method {
+				return &EnsureHandlerResult{File: src.file.File, Method: method, AlreadyExisted: true, Line: src.fset.Position(fd.Pos()).Line}, nil
 			}
 		}
 	}
-	return false
-}
-
-func findMethod(path, receiverType, method string) (line int, found bool, err error) {
-	fset := token.NewFileSet()
-	f, err := parser.ParseFile(fset, path, nil, 0)
+	// The existing fallback order is deterministic because ReadDir sorts by name.
+	if target == nil {
+		for _, src := range sources {
+			if !src.generated {
+				target = src.file
+				break
+			}
+		}
+	}
+	if target == nil {
+		target, err = b.open(paired, true)
+		if err != nil {
+			return nil, err
+		}
+		if target.Before != nil {
+			return nil, fmt.Errorf("cannot write a handler to %s: generated or different package", paired)
+		}
+	}
+	created := target.Before == nil && target.After == ""
+	line, err := appendStub(target, created, designerPath, receiverType, recvVar, method, paramType)
 	if err != nil {
-		return 0, false, fmt.Errorf("parse %s: %w", path, err)
+		return nil, err
 	}
-	for _, decl := range f.Decls {
-		fd, ok := decl.(*ast.FuncDecl)
-		if !ok || fd.Name.Name != method || fd.Recv == nil || len(fd.Recv.List) != 1 {
-			continue
-		}
-		se, ok := fd.Recv.List[0].Type.(*ast.StarExpr)
-		if !ok {
-			continue
-		}
-		if id, ok := se.X.(*ast.Ident); ok && id.Name == receiverType {
-			return fset.Position(fd.Pos()).Line, true, nil
-		}
-	}
-	return 0, false, nil
+	return &EnsureHandlerResult{File: target.File, Method: method, Created: true, FileCreated: created, Line: line}, nil
 }
 
-func appendStub(path string, fileCreated bool, designerPath, receiverType, recvVar, method, paramType string) (int, error) {
+func appendStub(file *sourceChange, fileCreated bool, designerPath, receiverType, recvVar, method, paramType string) (int, error) {
+	path := file.File
 	if fileCreated {
 		pkg, err := packageNameOf(designerPath)
 		if err != nil {
 			return 0, err
 		}
 		stub := stubText(recvVar, receiverType, method, qualify(paramType, goformsPkg))
-		content := fmt.Sprintf("package %s\n\nimport %q\n%s", pkg, goformsImportPath, stub)
-		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
-			return 0, fmt.Errorf("write %s: %w", path, err)
+		content := "package " + pkg + "\n"
+		if strings.Contains(stub, goformsPkg+".") {
+			content += fmt.Sprintf("\nimport %q\n", goformsImportPath)
 		}
+		content += stub
+		file.After = content
 		line := strings.Count(content, "\n") - strings.Count(stub, "\n") + 2
 		return line, nil
 	}
 
-	existing, err := os.ReadFile(path)
-	if err != nil {
-		return 0, fmt.Errorf("read %s: %w", path, err)
-	}
+	existing := file.After
 
 	// The catalog names argument types bare ("MouseEventArgs"), because that
 	// is also how the property panel labels them. A stub has to spell the
 	// package out, under whatever name this particular file imports goforms
 	// as - and if it does not import it yet, the import has to be added in
 	// the same write, or the stub arrives in a file that no longer compiles.
-	alias, imported := goformsAlias(path)
+	alias, imported := goformsAlias(path, existing)
 	if !imported {
 		alias = goformsPkg
 	}
 	stub := stubText(recvVar, receiverType, method, qualify(paramType, alias))
 
-	newContent := string(existing)
+	newContent := existing
 	if !strings.HasSuffix(newContent, "\n") {
 		newContent += "\n"
 	}
@@ -186,9 +131,7 @@ func appendStub(path string, fileCreated bool, designerPath, receiverType, recvV
 	}
 	line := strings.Count(newContent, "\n") + 2
 	newContent += stub
-	if err := os.WriteFile(path, []byte(newContent), 0o644); err != nil {
-		return 0, fmt.Errorf("write %s: %w", path, err)
-	}
+	file.After = newContent
 	return line, nil
 }
 
@@ -212,20 +155,35 @@ const (
 // generating the wrong signature would produce a stub that does not compile
 // against the call wiring it up.
 func stubText(recvVar, receiverType, method, paramType string) string {
-	params := fmt.Sprintf("sender any, e %s", paramType)
+	sender, args := "sender", "e"
+	if recvVar == sender {
+		sender = "source"
+	}
+	if recvVar == args {
+		args = "args"
+	}
+	params := fmt.Sprintf("%s any, %s %s", sender, args, paramType)
 	if paramType == noParams {
 		params = ""
 	}
-	return fmt.Sprintf("\nfunc (%s *%s) %s(%s) {\n}\n", recvVar, receiverType, method, params)
+	return fmt.Sprintf("\nfunc (%s *%s) %s(%s) {\n\t\n}\n", recvVar, receiverType, method, params)
 }
 
 // qualify puts pkg in front of an unqualified event-argument type. A type
 // that already names its package, and the noParams sentinel, pass through.
 func qualify(paramType, pkg string) string {
-	if paramType == noParams || paramType == "" || strings.Contains(paramType, ".") {
+	if paramType == noParams || paramType == "" {
 		return paramType
 	}
-	return pkg + "." + paramType
+	pointer := ""
+	if strings.HasPrefix(paramType, "*") {
+		pointer, paramType = "*", paramType[1:]
+	}
+	paramType = strings.TrimPrefix(paramType, goformsPkg+".")
+	if strings.Contains(paramType, ".") || pkg == "." {
+		return pointer + paramType
+	}
+	return pointer + pkg + "." + paramType
 }
 
 // goformsAlias reports the name path refers to the goforms package by, and
@@ -233,9 +191,9 @@ func qualify(paramType, pkg string) string {
 // spelled with that alias rather than a second, conflicting import, and the
 // pre-publication module path counts as an import too - a project still on it
 // is a working project, not one to add a duplicate import to.
-func goformsAlias(path string) (string, bool) {
+func goformsAlias(path, source string) (string, bool) {
 	fset := token.NewFileSet()
-	f, err := parser.ParseFile(fset, path, nil, parser.ImportsOnly)
+	f, err := parser.ParseFile(fset, path, source, parser.ImportsOnly)
 	if err != nil {
 		return "", false
 	}

@@ -1,5 +1,4 @@
-# Publishes the extension. Tag a commit `v0.6.1` and push the tag; everything
-# below is automatic.
+# Push the matching vX.Y.Z tag to verify the extension and publish a release.
 #
 # The version in package.json is the single source of truth - the tag has to
 # match it, and the job fails loudly if it does not, because a mismatch is the
@@ -37,7 +36,7 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
           cache: npm
 
       - uses: actions/setup-go@v5
@@ -62,10 +61,16 @@ jobs:
         run: |
           npx tsc --noEmit -p tsconfig.json
           npm test
+          npm run check:docs
+          npm run test:templates
           (cd tool && go vet ./... && go test ./...)
 
       - name: Build the .vsix
-        run: npx vsce package --out "goforms-designer-${{ env.VERSION || 'dev' }}.vsix"
+        run: |
+          export SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)
+          file="goforms-designer-${{ env.VERSION || 'dev' }}.vsix"
+          npm run package -- --out "$file"
+          npm run check:package -- "$file"
 
       - name: Publish to the VS Code Marketplace
         if: startsWith(github.ref, 'refs/tags/v') && !inputs.dry_run
@@ -87,7 +92,7 @@ jobs:
             echo "https://marketplace.visualstudio.com/manage, then re-run this job."
             exit 1
           fi
-          npx vsce publish --packagePath "goforms-designer-${{ env.VERSION }}.vsix"
+          npx vsce publish --skip-duplicate --packagePath "goforms-designer-${{ env.VERSION }}.vsix"
 
       - name: Publish to Open VSX
         if: startsWith(github.ref, 'refs/tags/v') && !inputs.dry_run
@@ -110,11 +115,12 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          node scripts/release-notes.cjs > "$RUNNER_TEMP/goforms-notes.md"
           # A release made by hand on GitHub - which is also what pushes the
           # tag - already exists by now; the .vsix goes onto it rather than
           # failing to create a second one.
           if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
             gh release upload "$GITHUB_REF_NAME" goforms-designer-*.vsix --clobber
           else
-            gh release create "$GITHUB_REF_NAME" goforms-designer-*.vsix --title "$GITHUB_REF_NAME" --generate-notes
+            gh release create "$GITHUB_REF_NAME" goforms-designer-*.vsix --title "GoForms Designer $GITHUB_REF_NAME" --notes-file "$RUNNER_TEMP/goforms-notes.md"
           fi

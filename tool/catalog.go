@@ -197,27 +197,32 @@ var baseEvents = map[string]string{
 var formDesc = &ControlDesc{
 	Type: "Form",
 	Setters: map[string]string{
-		"SetFixedSize":  "fixedSize",
-		"SetAutoScroll": "autoScroll",
-		"SetBackColor":  "backColor",
-		"SetPadding":    "padding",
+		"SetAcceptButton": "acceptButton",
+		"SetCancelButton": "cancelButton",
+		"SetKeyPreview":   "keyPreview",
+		"SetFixedSize":    "fixedSize",
+		"SetAutoScroll":   "autoScroll",
+		"SetBackColor":    "backColor",
+		"SetPadding":      "padding",
 	},
 	Kinds: map[string]string{
-		"fixedSize":  KindBool,
-		"autoScroll": KindBool,
-		"backColor":  KindColor,
-		"padding":    KindPadding,
-		"icon":       KindImage,
+		"acceptButton": KindRefPrefix + "Button",
+		"cancelButton": KindRefPrefix + "Button",
+		"keyPreview":   KindBool,
+		"fixedSize":    KindBool,
+		"autoScroll":   KindBool,
+		"backColor":    KindColor,
+		"padding":      KindPadding,
+		"icon":         KindImage,
 	},
 	Special: []string{"icon"},
 	// CenterOnScreen takes no argument, so it is a bool written as a bare
 	// call - the same shape a Timer's Start() has.
 	Calls: map[string]string{"centerOnScreen": "CenterOnScreen"},
-	// The Form's own events, on top of the ones every control has. Closing
-	// carries a *CancelEventArgs: a handler has to be able to say no, which
-	// a value copy could not.
-	Events:    []string{"Load", "Shown", "Closing", "Closed"},
-	EventArgs: map[string]string{"Closing": "*CancelEventArgs"},
+	// Form owns a window. It does not embed ControlBase. Offer only
+	// events present in the published framework used by new projects.
+	Events:    []string{"Load", "Shown", "Closing", "Closed", "Resize", "KeyDown", "KeyPress", "PreviewKeyDown", "PreviewKeyPress"},
+	EventArgs: map[string]string{"Closing": "*CancelEventArgs", "KeyDown": "KeyEventArgs", "KeyPress": "KeyPressEventArgs", "PreviewKeyDown": "*KeyEventArgs", "PreviewKeyPress": "*KeyPressEventArgs"},
 }
 
 // baseEventOrder keeps the property panel's event list stable and grouped
@@ -242,7 +247,7 @@ func eventArgType(desc *ControlDesc, event string) (string, bool) {
 				return "EventArgs", true
 			}
 		}
-		if desc.NonVisual {
+		if desc.NonVisual || desc.Type == "Form" {
 			// A Timer is not a ControlBase and has no Click to wire; saying
 			// it does would generate a stub that does not compile.
 			return "", false
@@ -260,7 +265,7 @@ func allEventsFor(desc *ControlDesc) []string {
 	var out []string
 	if desc != nil {
 		out = append(out, desc.Events...)
-		if desc.NonVisual {
+		if desc.NonVisual || desc.Type == "Form" {
 			return out
 		}
 	}
@@ -792,7 +797,8 @@ var catalog = map[string]*ControlDesc{
 	// Records and a position, that grids, lists and fields are bound to.
 	"BindingSource": {
 		Type: "BindingSource", Ctors: []string{"NewBindingSource"}, NonVisual: true,
-		Events: []string{"PositionChanged", "ListChanged"},
+		Events:    []string{"PositionChanged", "ListChanged", "ItemChanged", "DataError"},
+		EventArgs: map[string]string{"ItemChanged": "BindingItemEventArgs", "DataError": "BindingErrorEventArgs"},
 	},
 }
 

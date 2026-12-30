@@ -1,9 +1,8 @@
 // designer.js - vanilla-JS webview client for the GoForms visual designer.
 // No frameworks: the whole UI is DOM built/updated by hand from the
 // FormModel + catalog pushed from designerEditorProvider.ts. The extension
-// host (Go tool) is the single source of truth - after every user action we
-// send an 'apply' message and re-render from whatever fresh model comes
-// back, rather than predicting the new state ourselves.
+// host validates each command. Pending changes are layered on the last
+// confirmed model until their numbered replies arrive.
 (function () {
 	'use strict';
 
@@ -15,9 +14,7 @@
 	let catalog = null;
 	/** @type {string[]} Toolbox group names, in the order to show them. */
 	let categories = [];
-	/** Which side-panel tab is showing: 'controls' or 'properties'. */
-	let activeTab = 'properties';
-	/** Current filter text in the Controls tab. */
+	/** Current filter text in the toolbox. */
 	let toolboxFilter = '';
 	/**
 	 * The canvas element for each control, kept alive across refreshes so a
@@ -42,7 +39,7 @@
 	 */
 	let zoom = 1;
 	/** 'fit' recomputes the zoom whenever the form or the viewport changes. */
-	let zoomMode = '1';
+	let zoomMode = vscode.getState?.()?.zoom || 'auto';
 	/** Lock Controls: selection still works, dragging and resizing do not. */
 	let locked = false;
 	/** Tab Order mode: the canvas shows each control's tab index, and
@@ -82,8 +79,112 @@
 		return document.getElementById(id);
 	}
 
+	const { tr, t: labelFor, el: node, button: actionButton } = globalThis.GoFormsUI;
+	const pending = new Map();
+	const collapsedProps = new Set();
+	let confirmed = null, serial = 0, lastNudge = 0, nudgeGroup = '';
+	let bench, toolbox, lastHistory = {};
+	let inspectorMode = 'properties';
+	let currentObject = '';
+	let outlineDigest = '';
+	let activeZoomObserver;
+	function mount() {
+		activeZoomObserver?.disconnect();
+		rendered.clear();
+		trayEls.clear();
+		prevDigests = [];
+		toolboxFilter = '';
+		bench = globalThis.GoFormsWorkbench.mount(vscode, {
+			post, insertPair, zoom: zoomMode, duplicate: duplicateSelection, remove: deleteSelection,
+			select: id => {
+				setSelection(id || null, false);
+				updateSelectionClasses();
+				renderProperties();
+				renderOutline();
+				if (id) ctrlEl(id)?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+			},
+			mode: setInspectorMode, filterProperties,
+			filterTools: value => { toolboxFilter = value; renderControlsTab(); },
+			layout: () => { if (zoomMode === 'fit' || zoomMode === 'auto') applyZoom(); },
+		});
+		bench.mode(inspectorMode === 'events');
+		bench.history(lastHistory);
+		toolbox = globalThis.GoFormsToolbox.create(vscode, {
+			add: addControl, zoom: () => zoom, target: paletteTarget,
+		});
+		if (typeof ResizeObserver !== 'undefined') {
+			activeZoomObserver = new ResizeObserver(() => { if (zoomMode === 'fit' || zoomMode === 'auto') applyZoom(); });
+			activeZoomObserver.observe($('canvas-scroll'));
+		}
+	}
+
+	function updateStatus() {
+		if (!model || !bench) return;
+		const selected = selectedId && findControl(selectedId);
+		const hint = tabOrderMode ? tr('Щёлкайте элементы по порядку. Повторное нажатие «Порядок Tab» завершит настройку.', 'Click controls in order. Click Tab order again to finish.') :
+			locked ? tr('Элементы закреплены', 'Controls locked') :
+			selectedIds.size > 1 ? tr('Выравнивание доступно в свойствах', 'Align the selection in Properties') :
+			selected ? tr('Двойной щелчок открывает обработчик события', 'Double-click to open the default event handler') :
+				tr('Alt+1 — добавить элемент. Выберите его на форме, чтобы изменить свойства.', 'Alt+1 opens the toolbox. Select a control on the form to edit it.');
+		bench.update(model, selected, selectedIds.size, hint);
+	}
+
+	// The host commits edits in order. Retain the newest geometry while older
+	// replies are in flight so rapid key repeats and drags cannot undo each other.
+	function withPending(base) {
+		if (!base || !pending.size) return base;
+		const controls = new Map(base.controls.map(c => [c.id, c]));
+		let next = base;
+		for (const { ops } of pending.values()) {
+			for (const op of ops) {
+				const c = controls.get(op.id);
+				if (c && op.op === 'setBounds') {
+					const { x, y, w, h } = op;
+					controls.set(c.id, { ...c, x, y, w, h });
+				} else if (op.op === 'add' && !c) {
+					controls.set(op.id, { ...op, supported: true, props: {}, events: {} });
+				} else if (c && op.op === 'setProp' && op.prop === 'tabIndex') {
+					controls.set(c.id, { ...c, props: { ...c.props, tabIndex: op.value } });
+				} else if (op.op === 'setForm') {
+					next = { ...next, formTitle: op.text || next.formTitle, formWidth: op.w || next.formWidth, formHeight: op.h || next.formHeight };
+				}
+			}
+		}
+		return { ...next, controls: [...controls.values()] };
+	}
 	function post(msg) {
+		if (msg.type === 'apply') {
+			msg.request = ++serial;
+			const latest = pending.get(serial - 1);
+			if (msg.group && latest?.group === msg.group) pending.delete(serial - 1);
+			pending.set(serial, msg);
+			bench.status('saving');
+		}
 		vscode.postMessage(msg);
+	}
+	function reconcile(msg) {
+		if (msg.canUndo !== undefined) {
+			lastHistory = { canUndo: msg.canUndo, canRedo: msg.canRedo };
+			bench.history(lastHistory);
+		}
+		if (msg.request) {
+			const failed = pending.get(msg.request);
+			for (const id of pending.keys()) if (id <= msg.request) pending.delete(id);
+			if (msg.type === 'error') {
+				const rename = failed?.ops.find(op => op.op === 'rename');
+				if (rename && selectedId === rename.value) setSelection(rename.id, false);
+				model = withPending(confirmed);
+				propsDigest = null;
+				pruneSelection();
+				renderAll();
+			}
+		}
+		if (msg.model) {
+			confirmed = normalizeModel(msg.model);
+			model = withPending(confirmed);
+			bench.status(pending.size ? 'saving' : msg.type === 'init' ? 'ready' : 'saved');
+		}
+		if (msg.type === 'error' || msg.type === 'parseError') bench.status('error');
 	}
 
 	// Go's encoding/json marshals a nil slice as JSON `null` (e.g. a form
@@ -99,10 +200,29 @@
 
 	window.addEventListener('message', (event) => {
 		const msg = event.data;
+		reconcile(msg);
 		switch (msg.type) {
+			case 'language':
+				if (!['en', 'ru'].includes(msg.language) || document.documentElement.lang === msg.language) break;
+				document.documentElement.lang = msg.language;
+				closePopups();
+				propsDigest = null;
+				outlineDigest = '';
+				mount();
+				renderAll();
+				setLocked(locked);
+				setTabOrderMode(tabOrderMode);
+				bench.status(parseErrorMsg ? 'error' : pending.size ? 'saving' : 'ready');
+				break;
+			case 'favorites':
+				toolbox.favorites(msg.favorites);
+				renderControlsTab();
+				break;
 			case 'init':
-				model = normalizeModel(msg.model);
+				toolbox.favorites(msg.favorites);
 				catalog = msg.catalog;
+				propsDigest = null;
+				outlineDigest = '';
 				categories = msg.categories || [];
 				parseErrorMsg = null;
 				// Keep whatever is selected if it is still there. An init
@@ -111,12 +231,9 @@
 				// itself out from under the user mid-edit.
 				pruneSelection();
 				renderAll();
-				if (model && model.note) {
-					showToast(model.note, 'info');
-				}
+
 				break;
 			case 'model':
-				model = normalizeModel(msg.model);
 				pruneSelection();
 				renderAll();
 				break;
@@ -140,11 +257,10 @@
 				columnsFromType(msg.id, msg.fields || []);
 				break;
 			case 'handlerWired':
-				model = normalizeModel(msg.model);
 				if (msg.result.created) {
-					showToast(`Created ${msg.result.method} in ${basename(msg.result.file)}`, 'info');
+					showToast(tr(`Создан метод ${msg.result.method} в ${basename(msg.result.file)}`, `Created ${msg.result.method} in ${basename(msg.result.file)}`), 'info');
 				} else if (msg.result.fileCreated) {
-					showToast(`Created ${basename(msg.result.file)} with ${msg.result.method}`, 'info');
+					showToast(tr(`Создан файл ${basename(msg.result.file)} с методом ${msg.result.method}`, `Created ${basename(msg.result.file)} with ${msg.result.method}`), 'info');
 				}
 				renderAll();
 				break;
@@ -153,7 +269,7 @@
 		}
 	});
 
-	post({ type: 'ready' });
+
 
 	// The designer edits the file through the Go tool rather than through a
 	// TextDocument, so the editor's own undo never sees these changes - the
@@ -161,7 +277,19 @@
 	// The rest are the Visual Studio designer's keys: the clipboard, the
 	// arrows that nudge, Escape up a level.
 	window.addEventListener('keydown', (e) => {
+		if (bench.key(e) || e.isComposing || e.defaultPrevented) return;
 		const typing = isTypingTarget(e.target);
+		if (e.key === 'Escape' && (toolbox.cancel() || cancelPointerEdit())) { e.preventDefault(); return; }
+		if (!model || parseErrorMsg) return;
+		if (e.key === 'F2' && !typing && selectedId) {
+			e.preventDefault();
+			collapsedProps.delete('General');
+			showProperties();
+			const field = $('properties-panel').querySelector('.prop-row[data-prop="Name"]')?.querySelector('input');
+			field?.select();
+			return;
+		}
+		if (e.key === 'F7' && !e.shiftKey) { e.preventDefault(); post({ type: 'viewCode' }); return; }
 		if (e.key === 'Escape' && closePopups()) {
 			e.preventDefault();
 			return;
@@ -191,17 +319,14 @@
 			nudgeSelection(dx, dy, e.shiftKey, e.ctrlKey || e.metaKey ? 8 : 1);
 			return;
 		}
-		if (!(e.ctrlKey || e.metaKey)) return;
-		const key = e.key.toLowerCase();
+		if (typing || !(e.ctrlKey || e.metaKey)) return;
+		const key = /^Key[A-Z]$/.test(e.code) ? e.code.slice(3).toLowerCase() : e.key.toLowerCase();
 		if (key === 'z' && !e.shiftKey) {
 			e.preventDefault();
 			post({ type: 'undo' });
 		} else if (key === 'y' || (key === 'z' && e.shiftKey)) {
 			e.preventDefault();
 			post({ type: 'redo' });
-		} else if (typing) {
-			// Copy, paste and select-all in a property field are the field's.
-			return;
 		} else if (key === 'c') {
 			e.preventDefault();
 			copySelection();
@@ -323,7 +448,18 @@
 			}
 			ops.push({ op: 'setBounds', id: s.id, x: b.x, y: b.y, w: b.w, h: b.h });
 		}
-		if (ops.length) post({ type: 'apply', ops });
+		if (ops.length) {
+			const now = Date.now();
+			const signature = ops.map(op => op.id).join(',') + '/' + resize + '/' + step;
+			if (now - lastNudge > 400 || !nudgeGroup.startsWith(signature + '/')) {
+				nudgeGroup = signature + '/' + (serial + 1);
+			}
+			lastNudge = now;
+			post({ type: 'apply', ops, group: nudgeGroup });
+			model = withPending(confirmed);
+			renderCanvas();
+			renderProperties();
+		}
 	}
 
 	// siblingsOf lists the canvas controls sharing spec's container, in
@@ -389,7 +525,7 @@
 		const roots = clipRoots();
 		if (!roots.length) return;
 		post({ type: 'copy', data: clipboardPayload(roots) });
-		showToast(roots.length === 1 ? `Copied ${roots[0].id}` : `Copied ${roots.length} controls`, 'info');
+		showToast(roots.length === 1 ? tr(`Скопирован ${roots[0].id}`, `Copied ${roots[0].id}`) : tr(`Скопировано элементов — ${roots.length}`, `Copied ${roots.length} controls`), 'info');
 	}
 
 	function cutSelection() {
@@ -428,7 +564,7 @@
 	// container (a duplicate).
 	function pasteControls(data, sameForm, target) {
 		if (!data || !data.controls || !data.controls.length) {
-			showToast('Nothing to paste', 'info');
+			showToast(tr('Сначала скопируйте элемент.', 'Nothing to paste'), 'info');
 			return;
 		}
 		const taken = new Set(model.controls.map((c) => c.id));
@@ -545,8 +681,14 @@
 		return String(p).split(/[\\/]/).pop();
 	}
 
+	let indexedControls, controlIndex;
 	function findControl(id) {
-		return model && model.controls.find((c) => c.id === id);
+		if (!model || !id) return null;
+		if (indexedControls !== model.controls) {
+			indexedControls = model.controls;
+			controlIndex = new Map(indexedControls.map(spec => [spec.id, spec]));
+		}
+		return controlIndex.get(id);
 	}
 
 	// isComponent separates the two halves of model.controls: the things
@@ -632,100 +774,76 @@
 		renderOutline();
 	}
 
-	// ---------------------------------------------------------------------
-	// Side panel tabs
-	// ---------------------------------------------------------------------
-
-	function showTab(name) {
-		activeTab = name;
-		document.querySelectorAll('.side-tab').forEach((t) => {
-			t.classList.toggle('active', t.dataset.tab === name);
-		});
-		$('controls-panel').hidden = name !== 'controls';
-		$('properties-panel').hidden = name !== 'properties';
-		const outline = $('outline-panel');
-		if (outline) outline.hidden = name !== 'outline';
-		const help = $('prop-help');
-		if (help) help.hidden = name !== 'properties';
-		if (name === 'outline') renderOutline();
+	function setInspectorMode(name, reveal = true) {
+		if (reveal) bench.toggle('side', true, false);
+		inspectorMode = name;
+		bench.mode(name === 'events');
+		$('property-search').value = '';
+		$('properties-panel').scrollTop = 0;
+		filterProperties();
 	}
 
-	document.querySelectorAll('.side-tab').forEach((tab) => {
-		tab.addEventListener('click', () => showTab(tab.dataset.tab));
-	});
-
-	// The side panel's left edge is a splitter, as the Visual Studio
-	// property window's is: the column and menu item editors want more room
-	// than a property grid, and how much is the user's call. The width is
-	// kept in the webview's state, so it survives the editor being hidden
-	// and shown again.
-	const SIDE_MIN = 220;
-	function sideMax() { return Math.max(SIDE_MIN, Math.round(window.innerWidth * 0.6)); }
-	function setSideWidth(w) {
-		const panel = $('side-panel');
+	function filterProperties() {
+		const panel = $('properties-panel');
 		if (!panel) return;
-		const clamped = Math.min(sideMax(), Math.max(SIDE_MIN, Math.round(w)));
-		panel.style.flexBasis = clamped + 'px';
-		panel.style.maxWidth = clamped + 'px';
-		return clamped;
+		const term = $('property-search').value.trim().toLocaleLowerCase().replace(/ё/g, 'е');
+		const events = inspectorMode === 'events';
+		let matches = 0;
+		for (const group of panel.querySelectorAll('.prop-group')) {
+			const groupKey = group.dataset.group;
+			const title = group.querySelector('.prop-group-title');
+			const headerMatch = !term || (groupKey + ' ' + title.textContent).toLocaleLowerCase().includes(term);
+			const folded = !term && collapsedProps.has(groupKey);
+			let count = 0;
+			for (const row of group.children) {
+				if (row === title) continue;
+				const key = row.dataset.prop || '';
+				if (row.classList.contains('prop-row')) {
+					const label = row.querySelector('label') || row.querySelector('.prop-name');
+					const field = row.querySelector('input') || row.querySelector('select') || row.querySelector('textarea');
+					if (label && field && !field.getAttribute('aria-label')) field.setAttribute('aria-label', label.textContent);
+				}
+				const searchable = [key, row.textContent, row.title, globalThis.GoFormsText?.name(key.replace(/^event\./, ''))].join(' ');
+				const found = headerMatch || searchable.toLocaleLowerCase().replace(/ё/g, 'е').includes(term);
+				row.hidden = folded || !found;
+				if (found) count++;
+			}
+			group.hidden = events !== (groupKey === 'Events') || (!count && !headerMatch);
+			title.setAttribute('aria-expanded', String(!folded));
+			if (!group.hidden) matches++;
+		}
+		for (const other of panel.children) {
+			if (!other.classList.contains('prop-group')) other.hidden = events || !!term;
+		}
+		const empty = $('filter-empty');
+		empty.hidden = !!matches || !model;
+		empty.textContent = term ? tr('Ничего не найдено', 'No matches') :
+			tr('У объекта нет доступных событий.', 'No events available for this object.');
 	}
-	(function wireSideResizer() {
-		const panel = $('side-panel');
-		const host = panel && panel.parentElement;
-		if (!host || $('side-resizer')) return;
-		const grip = document.createElement('div');
-		grip.id = 'side-resizer';
-		grip.title = 'Drag to resize the panel; double-click to reset it';
-		host.insertBefore(grip, panel);
-		const saved = (vscode.getState && vscode.getState()) || {};
-		if (saved.sideWidth) setSideWidth(saved.sideWidth);
-		const remember = (w) => {
-			if (!vscode.setState) return;
-			const st = (vscode.getState && vscode.getState()) || {};
-			vscode.setState(Object.assign({}, st, { sideWidth: w }));
-		};
-		grip.addEventListener('pointerdown', (e) => {
-			e.preventDefault();
-			grip.setPointerCapture(e.pointerId);
-			grip.classList.add('dragging');
-			const startX = e.clientX;
-			const startW = panel.getBoundingClientRect().width;
-			let last = startW;
-			const move = (ev) => { last = setSideWidth(startW + (startX - ev.clientX)) || last; };
-			const up = () => {
-				grip.classList.remove('dragging');
-				grip.removeEventListener('pointermove', move);
-				grip.removeEventListener('pointerup', up);
-				remember(last);
-			};
-			grip.addEventListener('pointermove', move);
-			grip.addEventListener('pointerup', up);
-		});
-		grip.addEventListener('dblclick', () => {
-			panel.style.flexBasis = '';
-			panel.style.maxWidth = '';
-			remember(0);
-		});
-	})();
+
+	function showProperties() {
+		setInspectorMode('properties');
+	}
 
 	function renderParseError() {
-		$('controls-panel').innerHTML = '';
-		$('properties-panel').innerHTML = '';
+		for (const id of ['controls-panel', 'properties-panel', 'outline-panel', 'prop-help', 'object-select']) $(id).innerHTML = '';
+		$('component-tray').hidden = true;
+		$('filter-empty').hidden = true;
 		const scroll = $('canvas-scroll');
 		scroll.innerHTML = '';
-		const box = document.createElement('div');
-		box.id = 'parse-error';
-		const h2 = document.createElement('h2');
-		h2.textContent = "This file isn't in a shape the designer can edit yet";
-		const p = document.createElement('p');
-		p.textContent =
-			'GoForms Designer expects a struct embedding *goforms.Form with an initializeComponent() method (the generated half of the partial-class split). Details:';
-		const pre = document.createElement('pre');
-		pre.textContent = parseErrorMsg;
-		box.appendChild(h2);
-		box.appendChild(p);
-		box.appendChild(pre);
-		scroll.appendChild(box);
+		const box = node(scroll, 'div', '', undefined, 'parse-error');
+		node(box, 'h2', '', tr('Не удалось открыть форму', 'Cannot open this form'));
+		const at = /:(\d+):(\d+):/.exec(parseErrorMsg);
+		node(box, 'p', '', at
+			? tr(`Проверьте строку ${at[1]} в файле Go. Сохраните исправления, и конструктор откроет форму.`,
+				`Check line ${at[1]} of the Go file. Save your changes to reopen the designer.`)
+			: tr('Проверьте, что форма содержит *goforms.Form и метод initializeComponent(). Подробности ниже.',
+				'Check that the form embeds *goforms.Form and defines initializeComponent(). See the details below.'));
+		node(box, 'pre', '', parseErrorMsg);
+		const caption = tr('Открыть файл Go', 'Open Go file');
+		actionButton(box, 'open-error', 'code', caption, () => post({ type: 'openSource', line: at ? Number(at[1]) : 1 }), caption);
+		const retry = tr('Повторить', 'Retry');
+		actionButton(box, 'retry', 'refresh', retry, () => post({ type: 'ready' }), retry);
 	}
 
 	// ensureCanvasHost builds the canvas and its permanent furniture - the
@@ -770,9 +888,9 @@
 		// form larger than the visible canvas it also sat past the scroll.
 		// The edges are full-length, so there is always something to grab.
 		for (const [cls, axis, hint] of [
-			['form-grip-right', 'x', 'Drag to change the form width'],
-			['form-grip-bottom', 'y', 'Drag to change the form height'],
-			['form-grip-corner', 'xy', 'Drag to resize the form'],
+			['form-grip-right', 'x', tr('Потяните, чтобы изменить ширину формы', 'Drag to change the form width')],
+			['form-grip-bottom', 'y', tr('Потяните, чтобы изменить высоту формы', 'Drag to change the form height')],
+			['form-grip-corner', 'xy', tr('Потяните, чтобы изменить размер формы', 'Drag to resize the form')],
 		]) {
 			const grip = document.createElement('div');
 			grip.className = 'form-grip ' + cls;
@@ -802,6 +920,7 @@
 		});
 
 		scroll.appendChild(canvas);
+		bench.startPanel(scroll).hidden = true;
 		return canvas;
 	}
 
@@ -820,9 +939,10 @@
 	function applyZoom() {
 		const canvas = $('form-canvas');
 		if (!canvas || !model) return;
-		if (zoomMode === 'fit') {
-			zoom = fitZoom();
+		if (zoomMode === 'fit' || zoomMode === 'auto') {
+			zoom = Math.max(zoomMode === 'auto' ? 0.65 : 0.1, fitZoom());
 		}
+		bench?.scale(zoom);
 		canvas.style.transform = zoom === 1 ? '' : `scale(${zoom})`;
 		canvas.style.transformOrigin = 'top left';
 		// A transform does not change an element's layout box, so the scroll
@@ -838,21 +958,23 @@
 	function fitZoom() {
 		const scroll = $('canvas-scroll');
 		if (!scroll || !model || !model.formWidth || !model.formHeight) return 1;
-		const pad = 48; // the scroll host's padding, both sides
+		const pad = 56;
 		const w = (scroll.clientWidth || 0) - pad;
-		const h = (scroll.clientHeight || 0) - pad;
+		const h = (scroll.clientHeight || 0) - pad - 32;
 		if (w <= 0 || h <= 0) return 1;
 		return Math.min(1, w / model.formWidth, h / model.formHeight);
 	}
 
 	function setZoom(value) {
 		zoomMode = value;
+		vscode.setState?.({ ...vscode.getState?.(), zoom: value });
 		zoom = value === 'fit' ? fitZoom() : Number(value) || 1;
 		applyZoom();
 	}
 
 	function setLocked(on) {
 		locked = on;
+		updateStatus();
 		const btn = $('lock-toggle');
 		if (btn) {
 			btn.classList.toggle('active', on);
@@ -864,6 +986,7 @@
 
 	function setTabOrderMode(on) {
 		tabOrderMode = on;
+		updateStatus();
 		const btn = $('taborder-toggle');
 		if (btn) {
 			btn.classList.toggle('active', on);
@@ -891,7 +1014,7 @@
 			badge.className = 'tab-badge';
 			const idx = spec.props && spec.props.tabIndex;
 			badge.textContent = idx === undefined || idx === '' ? '–' : String(idx);
-			badge.title = `${spec.id}: tab index ${badge.textContent}`;
+			badge.title = tr(`${spec.id} · номер Tab ${badge.textContent}`, `${spec.id}: tab index ${badge.textContent}`);
 			el.appendChild(badge);
 		}
 	}
@@ -905,10 +1028,32 @@
 			.filter((n) => Number.isFinite(n));
 		const next = used.length ? Math.max(...used) + 1 : 0;
 		post({ type: 'apply', ops: [{ op: 'setProp', id: spec.id, prop: 'tabIndex', value: String(next) }] });
+		model = withPending(confirmed);
+		renderTabBadges();
 	}
 
 	function wireCanvasToolbar() {
 		const zoomSelect = $('zoom-select');
+		const scroll = $('canvas-scroll');
+		if (!scroll.dataset.wheel) {
+			scroll.dataset.wheel = '1';
+			scroll.addEventListener('wheel', ev => {
+				if (!ev.ctrlKey && !ev.metaKey) return;
+				ev.preventDefault();
+				const steps = [0.5, 0.75, 1, 1.25, 1.5, 2];
+				const value = ev.deltaY < 0 ? steps.find(z => z > zoom + 0.001) :
+					steps.reverse().find(z => z < zoom - 0.001);
+				if (!value) return;
+				const rect = scroll.getBoundingClientRect();
+				const x = ev.clientX - rect.left - 24, y = ev.clientY - rect.top - 55;
+				const ratio = value / zoom;
+				const sx = (scroll.scrollLeft + x) * ratio - x, sy = (scroll.scrollTop + y) * ratio - y;
+				zoomSelect.value = String(value);
+				setZoom(zoomSelect.value);
+				scroll.scrollLeft = sx;
+				scroll.scrollTop = sy;
+			}, { passive: false });
+		}
 		if (zoomSelect && !zoomSelect.dataset.bound) {
 			zoomSelect.dataset.bound = '1';
 			zoomSelect.addEventListener('change', () => setZoom(zoomSelect.value));
@@ -932,158 +1077,108 @@
 		setSelection(null, false);
 		updateSelectionClasses();
 		renderProperties();
+		renderOutline();
 	}
 
 	// ---------------------------------------------------------------------
 	// Toolbox
 	// ---------------------------------------------------------------------
 
-	// renderControlsTab draws the toolbox: every control type, grouped the way
-	// the Visual Studio toolbox groups them. The groups and their order come
-	// from the tool's catalog, so adding a control type never means editing a
-	// list here as well.
 	function renderControlsTab() {
-		const host = $('controls-panel');
-		host.innerHTML = '';
-
-		const search = document.createElement('input');
-		search.type = 'text';
-		search.className = 'toolbox-search';
-		search.placeholder = 'Search controls';
-		search.value = toolboxFilter;
-		search.addEventListener('input', () => {
-			toolboxFilter = search.value;
-			renderControlsTab();
-			// Re-rendering replaces the box, so put the caret back or every
-			// keystroke after the first would land nowhere.
-			const next = $('controls-panel').querySelector('.toolbox-search');
-			if (next) {
-				next.focus();
-				next.setSelectionRange(next.value.length, next.value.length);
-			}
-		});
-		host.appendChild(search);
-
-		// The project's own controls are read from its source when the
-		// designer opens; ↻ reads them again after adding one.
-		const rescan = document.createElement('button');
-		rescan.className = 'toolbox-rescan';
-		rescan.textContent = '↻ Project controls';
-		rescan.title = 'Look for the project\'s own controls again (types that embed a GoForms control, with a NewX constructor)';
-		rescan.addEventListener('click', () => post({ type: 'rescanToolbox' }));
-		host.appendChild(rescan);
-
-		const filter = toolboxFilter.trim().toLowerCase();
-		const groups = new Map();
-		for (const type of Object.keys(catalog).sort()) {
-			// "Form" is served with the catalog so the form's own panel can be
-			// built from the same data as every control's, but it is not a
-			// palette entry: it cannot be added, removed, renamed or parented.
-			if (type === 'Form') continue;
-			if (filter && !type.toLowerCase().includes(filter)) continue;
-			const cat = catalog[type].Category || 'Common Controls';
-			if (!groups.has(cat)) groups.set(cat, []);
-			groups.get(cat).push(type);
-		}
-
-		// Known categories first, in the tool's order; anything unexpected
-		// still gets shown rather than silently dropped.
-		const order = [...categories, ...[...groups.keys()].filter((c) => !categories.includes(c))];
-		let shown = 0;
-		for (const cat of order) {
-			const types = groups.get(cat);
-			if (!types || !types.length) continue;
-			shown += types.length;
-
-			const title = document.createElement('div');
-			title.className = 'toolbox-group';
-			title.textContent = cat;
-			host.appendChild(title);
-
-			for (const type of types) {
-				const btn = document.createElement('button');
-				btn.className = 'toolbox-item';
-				const custom = catalog[type].Custom;
-				btn.textContent = custom ? custom.name : catalog[type].Type || type;
-				btn.title = custom ? `Add a new ${type} (from ${custom.import})` : `Add a new ${type}`;
-				btn.addEventListener('click', () => addControl(type));
-				host.appendChild(btn);
-			}
-		}
-
-		if (!shown) {
-			const empty = document.createElement('div');
-			empty.className = 'prop-empty';
-			empty.textContent = `No control matches "${toolboxFilter}".`;
-			host.appendChild(empty);
-		}
+		toolbox.draw(catalog, categories, toolboxFilter);
 	}
 
-	function addControl(type) {
-		const desc = catalog[type];
-		if (!desc) {
-			return;
+	function paletteTarget(e, desc) {
+		const host = dropHostAt(e.clientX, e.clientY, new Set());
+		if (!host) {
+			const tray = $('component-tray');
+			return desc.NonVisual && document.elementsFromPoint(e.clientX, e.clientY).includes(tray) ? { el: tray } : null;
 		}
+		const rect = host.el.getBoundingClientRect();
+		const point = { x: toFormPx(e.clientX - rect.left), y: toFormPx(e.clientY - rect.top) };
+		return { ...host, point };
+	}
 
-		// A tray component goes nowhere in particular: it has no bounds and
-		// no container, and dropping it while a Panel happens to be selected
-		// must not try to parent it onto that panel.
-		if (desc.NonVisual) {
-			const trayId = generateId(type);
-			post({ type: 'apply', ops: [{ op: 'add', id: trayId, type }] });
-			setSelection(trayId, false);
-			showTab('properties');
-			return;
+	function freeCell(table, siblings, point) {
+		const columns = tracksOf(table, 'columns').length, rows = tracksOf(table, 'rows').length;
+		const taken = panels().tableCells(siblings, columns);
+		const wanted = point && panels().cellAt(tableGridOf(table), point.x, point.y);
+		const available = (x, y) => !taken.some(c => c.column <= x && c.column + (c.columnSpan || 1) > x &&
+			c.row <= y && c.row + (c.rowSpan || 1) > y);
+		if (wanted && available(wanted.column, wanted.row)) return { column: wanted.column, row: wanted.row };
+		for (let row = 0; row < rows; row++) {
+			for (let column = 0; column < columns; column++) if (available(column, row)) return { column, row };
 		}
+		return null;
+	}
 
-		let parent = '';
-		let slot = '';
-		if (selectedId) {
-			const sel = findControl(selectedId);
-			const selDesc = sel && catalog[sel.type];
-			const selSlots = sel ? slotsFor(sel) : [];
-			if (selSlots.length) {
-				// A slotted container takes children only through one of its
-				// parts; default to the half the user last clicked, or the
-				// page currently being designed.
-				parent = sel.id;
-				const shown = slotNameFor(sel, Math.min(pageChoice[sel.id] || 0, selSlots.length - 1));
-				slot = slotChoice[sel.id] || (selSlots.includes(shown) ? shown : selSlots[0]);
-			} else if (selDesc && selDesc.IsContainer) {
-				parent = sel.id;
-			}
-		}
+	// Insert a runnable starting layout as a single undo step. Only the
+	// designer file changes. User code is created on double-click as usual.
+	function insertPair() {
+		if (!model || parseErrorMsg || model.controls.length || !catalog.Button || !catalog.TextBox) return;
+		const width = model.formWidth;
+		const height = model.formHeight;
+		if (width < 100 || height < 80) return;
+		const x = width >= 160 ? 20 : 6;
+		const y = height >= 120 ? 20 : 4;
+		const horizontal = width >= 350;
+		const w = Math.min(120, width - x * 2);
+		const h = Math.min(32, Math.floor((height - y * 2 - 8) / 2));
+		const field = Math.min(285, width - x * 2 - (horizontal ? w + 10 : 0));
+		const ops = [
+			{ op: 'add', type: 'TextBox', id: generateId('TextBox'), x, y, w: field, h, text: '' },
+			{ op: 'add', type: 'Button', id: generateId('Button'), x: horizontal ? x + field + 10 : x,
+				y: horizontal ? y : y + h + 8, w, h, text: tr('Нажать', 'Click me') },
+		];
+		post({ type: 'apply', ops });
+		model = withPending(confirmed);
+		setSelection(ops[1].id, false);
+		toolboxAfterAdd();
+	}
 
+	function addControl(type, drop) {
+		const desc = catalog?.[type];
+		if (!desc || !model || parseErrorMsg) return;
 		const id = generateId(type);
-		const custom = desc.Custom;
-		const siblingCount = model.controls.filter(
-			(c) => parentKey(c.parent, c.parentSlot) === parentKey(parent, slot)
-		).length;
-		const step = 18;
-		const cascade = siblingCount % 10;
-		const x = 20 + cascade * step;
-		const y = 20 + cascade * step;
-
-		post({
-			type: 'apply',
-			ops: [
-				{
-					op: 'add',
-					id,
-					type,
-					parent,
-					parentSlot: slot,
-					x,
-					y,
-					w: desc.DefaultW,
-					h: desc.DefaultH,
-					// A project control has no text of its own to seed.
-					text: custom ? undefined : type,
-					custom,
-				},
-			],
-		});
+		const op = { op: 'add', id, type };
+		if (!desc.NonVisual) {
+			const { parent, slot, point } = drop || pasteTarget();
+			const owner = parent && findControl(parent);
+			const key = parentKey(parent, slot);
+			const siblings = canvasControls().filter(c => parentKey(c.parent, c.parentSlot) === key);
+			const size = { w: desc.DefaultW || 100, h: desc.DefaultH || 30 };
+			const managed = owner && !slot && ['TableLayoutPanel', 'FlowLayoutPanel'].includes(owner.type);
+			const boxes = managed ? [] : siblings.map(c => {
+				const el = rendered.get(c.id);
+				return el ? drawnRect(el, c) : c;
+			});
+			const rect = globalThis.GoFormsToolbox.place(hostBox(parent, slot), size, boxes, point);
+			if (!rect) {
+				showToast(tr('Нет свободного места. Увеличьте контейнер или перетащите элемент в нужную точку.',
+					'No free space. Enlarge the container or drag the control to a specific point.'), 'info');
+				return;
+			}
+			if (owner?.type === 'TableLayoutPanel' && !slot) {
+				const cell = freeCell(owner, siblings, point);
+				if (!cell) {
+					showToast(tr('В таблице нет свободной ячейки. Добавьте строку или столбец.', 'No cell available. Add a row or column.'), 'info');
+					return;
+				}
+				op.cell = cell;
+			}
+			Object.assign(op, { parent, parentSlot: slot, ...rect, text: desc.Custom ? undefined : type, custom: desc.Custom });
+		}
+		post({ type: 'apply', ops: [op] });
+		model = withPending(confirmed);
 		setSelection(id, false);
+		toolboxAfterAdd();
+	}
+
+	function toolboxAfterAdd() {
+		setInspectorMode('properties', false);
+		bench.autoCollapse();
+		renderAll();
+		if (document.activeElement !== $('toolbox-search')) $('canvas-scroll').focus({ preventScroll: true });
 	}
 
 	function generateId(type, taken) {
@@ -1117,7 +1212,7 @@
 		canvas.style.height = model.formHeight + 'px';
 		const titleBar = canvas.querySelector('.form-titlebar');
 		if (titleBar) {
-			titleBar.textContent = `${model.formTitle}  (${model.formWidth}×${model.formHeight})  — ${model.receiverType}`;
+			titleBar.textContent = model.formTitle || model.receiverType;
 		}
 		renderMenuBar(canvas);
 		canvas.style.backgroundColor = cssColor(model.formProps && model.formProps.backColor);
@@ -1157,7 +1252,7 @@
 			const m = document.createElement('span');
 			m.className = 'form-menu';
 			m.textContent = it.text;
-			m.title = `${menu.id}: edit the menu's items in the property panel`;
+			m.title = tr(`${menu.id} · измените пункты меню в свойствах`, `${menu.id}: edit the menu's items in the property panel`);
 			m.addEventListener('mousedown', (e) => {
 				e.stopPropagation();
 				const live = model.controls.find((c) => c.type === 'MenuStrip');
@@ -1216,7 +1311,7 @@
 				setSelection(spec.id, e.ctrlKey || e.metaKey || e.shiftKey);
 				updateSelectionClasses();
 				renderProperties();
-				showTab('properties');
+				showProperties();
 			});
 			items.appendChild(el);
 			trayEls.set(spec.id, el);
@@ -1259,10 +1354,10 @@
 		if (spec.type === 'Timer') {
 			const ms = (spec.props && spec.props.interval) || '1000';
 			const on = spec.props && spec.props.enabled === 'true';
-			return `${ms} ms, ${on ? 'started' : 'not started'}`;
+			return tr(`${ms} мс, ${on ? 'запущен' : 'остановлен'}`, `${ms} ms, ${on ? 'started' : 'not started'}`);
 		}
 		const title = spec.props && spec.props.title;
-		return title ? `"${title}"` : 'not on the form; select it to set its properties';
+		return title ? `"${title}"` : tr('Выберите компонент, чтобы изменить его свойства', 'not on the form; select it to set its properties');
 	}
 
 	function applyRenderPlan(plan) {
@@ -1691,7 +1786,7 @@
 		d.dataset.id = spec.id;
 		d.title = spec.supported
 			? `${spec.type} · ${spec.id}`
-			: `${spec.type} · ${spec.id} — unrecognized control type, shown read-only. This control's source is left untouched.`;
+			: tr(`${spec.type} · ${spec.id} — неизвестный тип. Доступен только просмотр.`, `${spec.type} · ${spec.id} — unrecognized control type, shown read-only. This control's source is left untouched.`);
 
 		if (spec.supported) {
 			// Realistic, per-type rendered content (buttons that look like
@@ -1722,13 +1817,6 @@
 		}
 
 		if (spec.supported) {
-			const handle = document.createElement('div');
-			handle.className = 'resize-handle';
-			handle.addEventListener('mousedown', (e) => {
-				const live = findControl(id);
-				if (live) onResizeMouseDown(e, live, d);
-			});
-			d.appendChild(handle);
 			d.addEventListener('mousedown', (e) => {
 				const live = findControl(id);
 				if (live) onCtrlMouseDown(e, live, d);
@@ -1752,7 +1840,7 @@
 				setSelection(id, false);
 				updateSelectionClasses();
 				renderProperties();
-				showTab('properties');
+				showProperties();
 			});
 		}
 
@@ -2044,7 +2132,7 @@
 		const value = propOr(spec, 'value', '');
 		const text = document.createElement('span');
 		text.className = 'cc-dtp-text' + (value ? '' : ' placeholder');
-		text.textContent = value || 'date';
+		text.textContent = value || tr('дата', 'date');
 		const icon = document.createElement('span');
 		icon.className = 'cc-dtp-icon';
 		icon.textContent = '📅';
@@ -2123,7 +2211,7 @@
 	// dimmed and labelled to make clear they aren't real data.
 	function gridSampleRows(colCount) {
 		return [0, 1, 2].map((r) =>
-			Array.from({ length: colCount }, (_, c) => `Cell ${r + 1}.${c + 1}`)
+			Array.from({ length: colCount }, (_, c) => tr('Ячейка ', 'Cell ') + (r + 1) + '.' + (c + 1))
 		);
 	}
 
@@ -2254,7 +2342,7 @@
 				// the panel then edits that column.
 				if (spec.columns || spec.items) {
 					cell.style.pointerEvents = 'auto';
-					cell.title = `Edit the ${title || 'column'} column`;
+					cell.title = tr(`Настроить столбец ${title}`, `Edit the ${title || 'column'} column`);
 					const index = drawn[i].index;
 					cell.addEventListener('mousedown', (e) => {
 						if (e.button === 2 || tabOrderMode) return;
@@ -2311,7 +2399,7 @@
 		if (!canScrollV && contentH > spec.h) {
 			c.classList.add('cc-grid-autoheight');
 			c.style.height = contentH + 'px';
-			c.title = `Vertical scrolling is off, so this grid grows to ${Math.round(contentH)}px at runtime.`;
+			c.title = tr(`Вертикальная прокрутка отключена. Высота таблицы в приложении составит ${Math.round(contentH)} пикс.`, `Vertical scrolling is off, so this grid grows to ${Math.round(contentH)}px at runtime.`);
 		} else if (canScrollV && contentH > spec.h) {
 			c.appendChild(fakeScrollBar('v'));
 		}
@@ -2321,7 +2409,7 @@
 
 		if (isSample) {
 			c.classList.add('cc-grid-sample');
-			c.title = 'Sample rows - no AddRow(...) calls found in the source.';
+			c.title = tr('Демонстрационные строки. В коде нет вызовов AddRow(...).', 'Sample rows - no AddRow(...) calls found in the source.');
 		}
 		return c;
 	}
@@ -2335,7 +2423,7 @@
 		propsDigest = null;
 		renderProperties();
 		renderOutline();
-		showTab('properties');
+		showProperties();
 		const spec = findControl(id);
 		const el = rendered.get(id);
 		if (spec && el) updateControlContent(el, spec);
@@ -2407,7 +2495,7 @@
 		const c = contentBase('cc-calendar');
 		const head = document.createElement('div');
 		head.className = 'cc-calendar-head';
-		head.textContent = '‹  Month Year  ›';
+		head.textContent = tr('‹  Месяц и год  ›', '‹  Month Year  ›');
 		c.appendChild(head);
 
 		const grid = document.createElement('div');
@@ -2459,7 +2547,7 @@
 		hint.className = 'cc-layout-hint';
 		const dir = propOr(spec, 'flowDirection', 'FlowLeftToRight').replace('Flow', '');
 		const wrap = propOr(spec, 'wrapContents', 'true') !== 'false' ? 'wrap' : 'no wrap';
-		hint.textContent = `Flow · ${dir} · ${wrap}`;
+		hint.textContent = tr(`Поток · ${dir} · ${wrap === 'wrap' ? 'с переносом' : 'без переноса'}`, `Flow · ${dir} · ${wrap}`);
 		c.appendChild(hint);
 		return c;
 	}
@@ -2490,20 +2578,20 @@
 		if (!spec.tableReadOnly) {
 			for (let i = 0; i + 1 < cols; i++) {
 				const g = line('tl-grip v', grid.colOffsets[i + 1] - 3, y1, 7, y2 - y1);
-				g.title = 'Drag to resize the columns';
+				g.title = tr('Перетащите границу столбцов', 'Drag to resize the columns');
 				g.style.pointerEvents = 'auto';
 				g.addEventListener('mousedown', (e) => startTrackResize(e, spec.id, 'columns', i));
 			}
 			for (let i = 0; i + 1 < rows; i++) {
 				const g = line('tl-grip h', x1, grid.rowOffsets[i + 1] - 3, x2 - x1, 7);
-				g.title = 'Drag to resize the rows';
+				g.title = tr('Перетащите границу строк', 'Drag to resize the rows');
 				g.style.pointerEvents = 'auto';
 				g.addEventListener('mousedown', (e) => startTrackResize(e, spec.id, 'rows', i));
 			}
 		}
 		const hint = document.createElement('div');
 		hint.className = 'cc-layout-hint';
-		hint.textContent = `Table · ${cols}×${rows}`;
+		hint.textContent = `${labelFor('Table')} · ${cols}×${rows}`;
 		c.appendChild(hint);
 		return c;
 	}
@@ -2560,7 +2648,7 @@
 		first.dataset.slot = 'Panel1';
 		const bar = document.createElement('div');
 		bar.className = 'cc-split-bar';
-		bar.title = 'Drag to set SplitterDistance';
+		bar.title = tr('Перетащите разделитель, чтобы изменить SplitterDistance', 'Drag to set SplitterDistance');
 		// The bar opts back into mouse events: dragging it moves the
 		// splitter, not the whole container.
 		bar.style.pointerEvents = 'auto';
@@ -2689,7 +2777,7 @@
 			const tab = document.createElement('span');
 			tab.className = 'cc-tab' + (i === shown ? ' active' : '');
 			tab.textContent = item.text;
-			tab.title = `Design this page (${slotNameFor(spec, i)})`;
+			tab.title = tr(`Открыть страницу ${slotNameFor(spec, i)}`, `Design this page (${slotNameFor(spec, i)})`);
 			// Tabs opt back into mouse events (.ctrl-content turns them off)
 			// so switching pages is a plain click, as in the running form.
 			tab.style.pointerEvents = 'auto';
@@ -2872,7 +2960,7 @@
 				const glyph = document.createElement('div');
 				glyph.className = 'move-glyph';
 				glyph.textContent = '✥';
-				glyph.title = `Drag to move ${sel.id}`;
+				glyph.title = tr(`Перетащите для перемещения ${sel.id}`, `Drag to move ${sel.id}`);
 				glyph.addEventListener('mousedown', (e) => {
 					const live = findControl(sel.id);
 					if (live) onCtrlMouseDown(e, live, el, true);
@@ -2880,6 +2968,7 @@
 				el.appendChild(glyph);
 			}
 		}
+		drawResizeFrame(sel);
 		drawSmartTag();
 	}
 
@@ -2927,9 +3016,7 @@
 		updateSelectionClasses();
 		renderProperties();
 		renderOutline();
-		// Picking something on the canvas is a request to look at it, so the
-		// panel shows its properties without a second click on the tab.
-		showTab('properties');
+
 
 		// Locked: the click above still selected the control, which is what
 		// Lock Controls is for - inspecting a finished layout without nudging
@@ -2974,6 +3061,8 @@
 			cell: null,
 			flowIndex: null,
 		};
+		dragState.neighbours = snapNeighbours(dragState);
+		dragState.box = hostBox(dragState.parent, dragState.slot);
 		document.addEventListener('mousemove', onDragMove);
 		document.addEventListener('mouseup', onDragUp);
 	}
@@ -3025,7 +3114,7 @@
 		// every other member follows by exactly the same amount, so their
 		// relative arrangement survives the drag. Alt drags freely.
 		const raw = { x: dragState.origX + dx, y: dragState.origY + dy, w: dragState.w, h: dragState.h };
-		const snapped = geo().snapMove(raw, snapNeighbours(dragState), hostBox(dragState.parent, dragState.slot), e.altKey ? 0 : undefined);
+		const snapped = geo().snapMove(raw, dragState.neighbours, dragState.box, e.altKey ? 0 : undefined);
 		const appliedDX = snapped.rect.x - dragState.origX;
 		const appliedDY = snapped.rect.y - dragState.origY;
 
@@ -3037,6 +3126,8 @@
 		}
 		dragState.newX = Math.max(0, Math.round(snapped.rect.x));
 		dragState.newY = Math.max(0, Math.round(snapped.rect.y));
+		if (resizeFrame) applyBounds(resizeFrame, { ...raw, x: dragState.newX, y: dragState.newY });
+		bench.measure(dragState.id, { ...raw, x: dragState.newX, y: dragState.newY });
 		showGuides(snapped.guides, dragState.parent, dragState.slot);
 		trackDropHost(e.clientX, e.clientY);
 	}
@@ -3301,7 +3392,7 @@
 			updateSelectionClasses();
 			renderProperties();
 			renderOutline();
-			showTab('properties');
+			showProperties();
 		};
 		document.addEventListener('mousemove', move);
 		document.addEventListener('mouseup', up);
@@ -3311,90 +3402,112 @@
 	// Resize
 	// ---------------------------------------------------------------------
 
-	function onResizeMouseDown(e, spec, d) {
+	// Keep the handles outside the control. Its children remain clipped and
+	// the action button in the top-right corner stays clickable.
+	let resizeFrame = null;
+	function drawResizeFrame(spec) {
+		const d = spec && rendered.get(spec.id);
+		const dock = spec && propOr(spec, 'dock', 'DockNone');
+		const edges = !d || !d.parentElement || !spec.supported || locked || tabOrderMode || d.classList.contains('in-cell') ? [] :
+			d.classList.contains('in-flow') ? ['e', 'se', 's'] :
+			({ DockFill: [], DockTop: ['s'], DockRight: ['w'], DockLeft: ['e'], DockBottom: ['n'] })[dock] ||
+				['nw', 'n', 'ne', 'e', 'se', 's', 'sw', 'w'];
+		const key = spec && spec.id + '/' + edges.join(',');
+		if (!edges.length || resizeFrame?.parentElement !== d.parentElement || resizeFrame?.dataset.frame !== key) {
+			resizeFrame?.remove();
+			resizeFrame = null;
+		}
+		if (!edges.length) return;
+		if (!resizeFrame) {
+			const frame = resizeFrame = node(d.parentElement, 'div', 'resize-frame');
+			frame.dataset.frame = key;
+			for (const edge of edges) {
+				const grip = node(frame, 'div', 'resize-handle grip-' + edge);
+				grip.title = tr('Потяните за маркер. Alt отключает выравнивание, Esc отменяет изменение.',
+					'Drag to resize. Hold Alt to disable snapping. Esc cancels.');
+				grip.addEventListener('mousedown', e => {
+					const live = findControl(spec.id);
+					const current = rendered.get(spec.id);
+					if (live && current) onResizeMouseDown(e, live, current, edge);
+				});
+				grip.addEventListener('dblclick', e => e.stopPropagation());
+			}
+		}
+		applyBounds(resizeFrame, drawnRect(d, spec));
+	}
+
+	function onResizeMouseDown(e, spec, d, edge) {
 		e.stopPropagation();
 		e.preventDefault();
-		if (locked || tabOrderMode) {
-			// The handles are hidden in both modes, so this is only reachable
-			// if one is toggled on mid-drag - but a resize that still went
-			// through would be exactly the accident Lock exists to prevent.
-			return;
-		}
-		selectedId = spec.id;
-		updateSelectionClasses();
-		renderProperties();
-
-		const drawn = drawnRect(d, spec);
+		if (locked || tabOrderMode || e.button === 2) return;
+		const parent = spec.parent || '', slot = spec.parentSlot || '';
+		const state = { parentId: parentKey(parent, slot), members: [{ id: spec.id }] };
 		resizeState = {
-			id: spec.id,
-			el: d,
-			parent: spec.parent || '',
-			slot: spec.parentSlot || '',
-			drawnX: drawn.x,
-			drawnY: drawn.y,
-			startClientX: e.clientX,
-			startClientY: e.clientY,
-			x: spec.x,
-			y: spec.y,
-			origW: spec.w,
-			origH: spec.h,
+			id: spec.id, el: d, parent, slot, edge, spec,
+			drawn: drawnRect(d, spec), neighbours: snapNeighbours(state), box: hostBox(parent, slot),
+			startClientX: e.clientX, startClientY: e.clientY,
 			moved: false,
-			newW: spec.w,
-			newH: spec.h,
 		};
 		document.addEventListener('mousemove', onResizeMove);
 		document.addEventListener('mouseup', onResizeUp);
 	}
 
 	function onResizeMove(e) {
-		if (!resizeState) return;
-		const dx = toFormPx(e.clientX - resizeState.startClientX);
-		const dy = toFormPx(e.clientY - resizeState.startClientY);
-		if (Math.abs(dx) > 2 || Math.abs(dy) > 2) {
-			resizeState.moved = true;
-		}
-		if (!resizeState.moved) return;
-		let nw = Math.max(10, Math.round(resizeState.origW + dx));
-		let nh = Math.max(10, Math.round(resizeState.origH + dy));
-		// The edges being pulled snap to the neighbours' and the container's,
-		// as a move does; Alt resizes freely.
-		const state = { parentId: parentKey(resizeState.parent, resizeState.slot), members: [{ id: resizeState.id }] };
-		const snapped = geo().snapResize(
-			{ x: resizeState.drawnX, y: resizeState.drawnY, w: nw, h: nh },
-			['e', 's'],
-			snapNeighbours(state),
-			hostBox(resizeState.parent, resizeState.slot),
-			e.altKey ? 0 : undefined
-		);
-		nw = Math.max(10, Math.round(snapped.rect.w));
-		nh = Math.max(10, Math.round(snapped.rect.h));
-		showGuides(snapped.guides, resizeState.parent, resizeState.slot);
-		resizeState.el.style.width = nw + 'px';
-		resizeState.el.style.height = nh + 'px';
-		resizeState.newW = nw;
-		resizeState.newH = nh;
+		const r = resizeState;
+		if (!r) return;
+		const dx = toFormPx(e.clientX - r.startClientX);
+		const dy = toFormPx(e.clientY - r.startClientY);
+		if (!r.moved && Math.abs(dx) <= 2 && Math.abs(dy) <= 2) return;
+		r.moved = true;
+		const { rect, guides } = geo().resizeFrom(r.drawn, r.edge, dx, dy, r.neighbours, r.box, e.altKey ? 0 : undefined);
+		showGuides(guides, r.parent, r.slot);
+		applyBounds(r.el, rect);
+		if (resizeFrame) applyBounds(resizeFrame, rect);
+		// Coordinates of flow and docked controls are determined by the
+		// parent. A resize changes only the relevant design-time dimensions.
+		const managed = r.el.classList.contains('in-flow') || r.el.classList.contains('docked');
+		r.bounds = {
+			x: managed ? r.spec.x : rect.x, y: managed ? r.spec.y : rect.y,
+			w: /[ew]/.test(r.edge) ? rect.w : r.spec.w,
+			h: /[ns]/.test(r.edge) ? rect.h : r.spec.h,
+		};
+		bench.measure(r.id, rect);
 	}
 
 	function onResizeUp() {
 		document.removeEventListener('mousemove', onResizeMove);
 		document.removeEventListener('mouseup', onResizeUp);
 		clearGuides();
-		if (resizeState && resizeState.moved) {
-			post({
-				type: 'apply',
-				ops: [
-					{
-						op: 'setBounds',
-						id: resizeState.id,
-						x: resizeState.x,
-						y: resizeState.y,
-						w: resizeState.newW,
-						h: resizeState.newH,
-					},
-				],
-			});
-		}
+		const r = resizeState;
 		resizeState = null;
+		if (r?.bounds) post({ type: 'apply', ops: [{ op: 'setBounds', id: r.id, ...r.bounds }] });
+		updateStatus();
+	}
+
+	function cancelPointerEdit() {
+		if (!resizeState && !formResizeState && !dragState) return false;
+		const moved = !!(resizeState?.moved || formResizeState?.moved || dragState?.moved);
+		if (resizeState) {
+			applyBounds(resizeState.el, resizeState.drawn);
+			resizeState.bounds = null;
+			onResizeUp();
+		}
+		if (dragState) {
+			for (const m of dragState.members) {
+				m.el.style.left = m.origX + 'px';
+				m.el.style.top = m.origY + 'px';
+			}
+			dragState.moved = false;
+			onDragUp();
+		}
+		if (formResizeState) {
+			formResizeState.moved = false;
+			onFormResizeUp();
+			renderCanvas();
+		}
+		updateSelectionClasses();
+		updateStatus();
+		return moved;
 	}
 
 	// ---------------------------------------------------------------------
@@ -3410,9 +3523,7 @@
 	function onFormResizeMouseDown(e, axis) {
 		e.stopPropagation();
 		e.preventDefault();
-		if (locked) {
-			return;
-		}
+		if (locked || tabOrderMode || e.button === 2) return;
 		selectForm();
 
 		formResizeState = {
@@ -3448,9 +3559,10 @@
 			canvas.style.height = nh + 'px';
 			const titleBar = canvas.querySelector('.form-titlebar');
 			if (titleBar) {
-				titleBar.textContent = `${model.formTitle}  (${nw}×${nh})  — ${model.receiverType}`;
+				titleBar.textContent = `${model.formTitle}   ${nw} × ${nh}`;
 			}
 		}
+		bench.measure(model.receiverType, { w: nw, h: nh });
 		formResizeState.newW = nw;
 		formResizeState.newH = nh;
 	}
@@ -3478,6 +3590,18 @@
 	let propsDigest = null;
 
 	function renderProperties() {
+		updateStatus();
+		const objectKey = selectedId || '';
+		if (objectKey !== currentObject) {
+			currentObject = objectKey;
+			$('property-search').value = '';
+			$('properties-panel').scrollTop = 0;
+			$('prop-help').innerHTML = '';
+		}
+		if (buildInspector() !== false) filterProperties();
+	}
+
+	function buildInspector() {
 		const panel = $('properties-panel');
 		const spec = selectedId ? findControl(selectedId) : null;
 
@@ -3500,12 +3624,26 @@
 			model ? model.controls.map((c) => c.id) : null,
 			spec && [
 				spec.type, spec.id, spec.parent, spec.parentSlot, spec.supported,
-				spec.x, spec.y, spec.w, spec.h,
+				spec.cell, spec.columns, spec.tableColumns, spec.tableRows, spec.toolTips, spec.bindings,
 				spec.text, spec.items, spec.props, spec.events,
 				spec.collection, spec.collectionReadOnly,
 			],
 		]);
-		if (digest === propsDigest) return;
+		if (digest === propsDigest) {
+			// Geometry changes on every key repeat. Keep active editors and the
+			// rest of the property grid intact when only the rectangle moved.
+			if (spec) {
+				const group = panel.querySelector('.prop-group[data-group="Bounds"]');
+				if (group) {
+					const box = { X: spec.x, Y: spec.y, Width: spec.w, Height: spec.h };
+					for (const row of group.querySelectorAll('.prop-row')) {
+						const input = row.querySelector('input');
+						if (input && input !== document.activeElement) input.value = String(box[row.dataset.prop]);
+					}
+				}
+			}
+			return false;
+		}
 		propsDigest = digest;
 
 		// Rebuilding would otherwise jump back to the top, so the property
@@ -3531,7 +3669,7 @@
 			note.className = 'hint';
 			note.style.marginBottom = '10px';
 			note.textContent =
-				"This control type isn't recognized by the designer's catalog, so it is shown read-only here to avoid corrupting its source. Edit it directly in the .go file if needed.";
+				tr('Конструктор не знает этот тип элемента. Его свойства доступны только для чтения. Внести изменения можно в файле Go.', "This control type isn't recognized by the designer's catalog, so it is shown read-only here to avoid corrupting its source. Edit it directly in the .go file if needed.");
 			panel.appendChild(note);
 			appendBoundsGroup(panel, spec, true);
 			return;
@@ -3545,7 +3683,7 @@
 			note.className = 'hint';
 			note.style.marginBottom = '10px';
 			note.textContent =
-				'A component belongs to the form but is not on it, so it has no position or size. It is a field like any other control: rename it, set its properties, wire its events.';
+				tr('У компонента нет координат и размера. Здесь можно изменить его имя, свойства и обработчики событий.', 'A component belongs to the form but is not on it, so it has no position or size. It is a field like any other control: rename it, set its properties, wire its events.');
 			panel.appendChild(note);
 			appendNameGroup(panel, spec);
 		} else {
@@ -3553,6 +3691,7 @@
 				appendAlignGroup(panel);
 			}
 			appendNameGroup(panel, spec);
+			if (desc?.Setters?.SetText !== undefined) appendTextGroup(panel, spec);
 			appendParentGroup(panel, spec);
 			appendBoundsGroup(panel, spec, false);
 			const parent = spec.parent && !spec.parentSlot ? findControl(spec.parent) : null;
@@ -3560,9 +3699,6 @@
 		}
 		if (spec.type === 'TableLayoutPanel') appendTableGroup(panel, spec);
 
-		if (desc && desc.Setters && desc.Setters.SetText !== undefined) {
-			appendTextGroup(panel, spec);
-		}
 
 		// ListView and DataGridView reuse Items for their column titles, so
 		// the same editor serves both - only the label differs.
@@ -3620,7 +3756,7 @@
 		panel.scrollTop = snap.scroll;
 		const f = snap.focus;
 		if (!f) return;
-		const row = [...panel.querySelectorAll('.prop-row')].concat([...panel.querySelectorAll('.coll-row')]).find((r) => r.dataset.prop === f.prop);
+		const row = [...panel.querySelectorAll('.prop-row'), ...panel.querySelectorAll('.coll-row'), ...panel.querySelectorAll('.event-row')].find((r) => r.dataset.prop === f.prop);
 		if (!row) return;
 		const fields = row.descendants ? row.descendants : [...row.querySelectorAll('*')];
 		const target = fields.find((el) => el.tagName === f.tag && (f.check === null || el.dataset.style === f.check || el.value === f.check));
@@ -3641,7 +3777,7 @@
 	// primary control - the last one clicked - which is the same rule the
 	// WinForms designer uses.
 	function appendAlignGroup(panel) {
-		const g = groupEl(`Align ${selectedIds.size} controls`);
+		const g = groupEl(tr(`Выравнивание · ${selectedIds.size}`, `Align ${selectedIds.size} controls`));
 
 		const commands = [
 			['Left', 'left'],
@@ -3662,7 +3798,7 @@
 		for (const [label, how] of commands) {
 			const btn = document.createElement('button');
 			btn.className = 'align-btn';
-			btn.textContent = label;
+			btn.textContent = labelFor(label);
 			btn.dataset.align = how;
 			if ((how === 'spaceX' || how === 'spaceY') && selectedIds.size < 3) btn.disabled = true;
 			btn.addEventListener('click', () => applyAlign(how));
@@ -3672,7 +3808,7 @@
 
 		const hint = document.createElement('div');
 		hint.className = 'hint';
-		hint.textContent = 'Aligns to the last-clicked control; spacing evens the gaps between the first and the last. Ctrl or Shift click to extend the selection.';
+		hint.textContent = tr('Образец для выравнивания — последний выбранный элемент. Удерживайте Ctrl или Shift, чтобы выделить ещё один.', 'Aligns to the last-clicked control; spacing evens the gaps between the first and the last. Ctrl or Shift click to extend the selection.');
 		g.appendChild(hint);
 		panel.appendChild(g);
 	}
@@ -3711,15 +3847,23 @@
 	// appendNameGroup renames the control: the struct field, every reference
 	// to it, and any handler still named after it. The tool refuses invalid
 	// or already-taken names, so this only has to reset the box on failure.
+	function validName(name) {
+		return /^[\p{L}_][\p{L}\p{Nd}_]*$/u.test(name) &&
+			!/^(_|break|case|chan|const|continue|default|defer|else|fallthrough|for|func|go|goto|if|import|interface|map|package|range|return|select|struct|switch|type|var)$/.test(name);
+	}
+
 	function appendNameGroup(panel, spec) {
-		const g = groupEl('Name');
+		const g = groupEl('General');
 		const row = document.createElement('div');
 		row.className = 'prop-row';
 		const label = document.createElement('label');
-		label.textContent = 'Name';
+		label.textContent = labelFor('Name');
+		row.dataset.prop = 'Name';
 		const input = document.createElement('input');
 		input.type = 'text';
 		input.value = spec.id;
+		input.dataset.initial = spec.id;
+		input.setAttribute('aria-label', labelFor('Name'));
 
 		const commit = () => {
 			const next = input.value.trim();
@@ -3729,6 +3873,14 @@
 			}
 			// Select the new id once the model comes back, so the panel does
 			// not jump to "nothing selected" after a successful rename.
+			if (findControl(next) || !validName(next)) {
+				showToast(findControl(next) ? tr(`Имя «${next}» уже занято. Введите другое.`, `The name “${next}” is already used. Choose a different name.`) :
+					tr('Введите имя Go из букв, цифр и знака _. Первым символом должна быть буква или _.', 'Use a Go identifier starting with a letter or underscore.'), 'error');
+				input.value = spec.id;
+				input.focus();
+				input.select();
+				return;
+			}
 			setSelection(next, false);
 			post({ type: 'apply', ops: [{ op: 'rename', id: spec.id, value: next }] });
 		};
@@ -3742,8 +3894,10 @@
 		g.appendChild(row);
 		const hint = document.createElement('div');
 		hint.className = 'hint';
-		hint.textContent = 'Renames the field and any handler named after it.';
-		g.appendChild(hint);
+		hint.textContent = tr('Вместе с полем переименуются его одноимённые обработчики.', 'Renames the field and any handler named after it.');
+		input.title = hint.textContent;
+		row.addEventListener('focusin', () => showHelp('Name', hint.textContent));
+		row.addEventListener('mouseenter', () => showHelp('Name', hint.textContent));
 		panel.appendChild(g);
 	}
 
@@ -3752,15 +3906,16 @@
 	// drop onto - and the only way to see, in words, which half of a
 	// SplitContainer a control is actually in.
 	function appendParentGroup(panel, spec) {
-		const g = groupEl('Parent');
+		const g = panel.querySelector('.prop-group[data-group="General"]');
 		const row = document.createElement('div');
 		row.className = 'prop-row';
 		const label = document.createElement('label');
-		label.textContent = 'In';
+		label.textContent = labelFor('Parent');
 		const select = document.createElement('select');
 
+		row.dataset.prop = 'Parent';
 		const current = parentKey(spec.parent, spec.parentSlot);
-		const options = [{ key: '', text: '(Form)' }];
+		const options = [{ key: '', text: tr('(Форма)', '(Form)') }];
 		for (const other of model.controls) {
 			// A container can't go inside itself or anything it contains.
 			if (other.id === spec.id || isInsideAny(other.id, new Set([spec.id]))) continue;
@@ -3813,9 +3968,14 @@
 		const g = document.createElement('div');
 		g.className = 'prop-group';
 		g.dataset.group = title;
-		const t = document.createElement('div');
+		const t = document.createElement('button');
+		t.type = 'button';
 		t.className = 'prop-group-title';
-		t.textContent = title;
+		t.textContent = labelFor(title);
+		t.addEventListener('click', () => {
+			if (collapsedProps.has(title)) collapsedProps.delete(title); else collapsedProps.add(title);
+			filterProperties();
+		});
 		g.appendChild(t);
 		return g;
 	}
@@ -3842,7 +4002,8 @@
 			const row = document.createElement('div');
 			row.className = 'prop-row';
 			const label = document.createElement('label');
-			label.textContent = labelText;
+			label.textContent = tr(({ W: 'Ширина', H: 'Высота' })[labelText] || labelText, labelText);
+			row.dataset.prop = ({ W: 'Width', H: 'Height' })[labelText] || labelText;
 			input.readOnly = readOnly;
 			if (readOnly) input.disabled = true;
 			row.appendChild(label);
@@ -3852,10 +4013,15 @@
 
 		if (!readOnly) {
 			const commit = () => {
-				const x = parseFloat(xIn.value) || 0;
-				const y = parseFloat(yIn.value) || 0;
-				const w = Math.max(1, parseFloat(wIn.value) || 1);
-				const h = Math.max(1, parseFloat(hIn.value) || 1);
+				if ([xIn, yIn, wIn, hIn].some(input => !input.value.trim() || !Number.isFinite(Number(input.value)))) {
+					const s = findControl(spec.id) || spec;
+					[xIn.value, yIn.value, wIn.value, hIn.value] = [s.x, s.y, s.w, s.h].map(String);
+					return;
+				}
+				const x = Math.round(Number(xIn.value));
+				const y = Math.round(Number(yIn.value));
+				const w = Math.max(1, Math.round(Number(wIn.value)));
+				const h = Math.max(1, Math.round(Number(hIn.value)));
 				post({ type: 'apply', ops: [{ op: 'setBounds', id: spec.id, x, y, w, h }] });
 			};
 			[xIn, yIn, wIn, hIn].forEach((input) => {
@@ -3870,16 +4036,19 @@
 	}
 
 	function appendTextGroup(panel, spec) {
-		const g = groupEl('Text');
+		const g = panel.querySelector('.prop-group[data-group="General"]');
 		const row = document.createElement('div');
 		row.className = 'prop-row';
 		const label = document.createElement('label');
-		label.textContent = 'Text';
+		label.textContent = labelFor('Text');
+		row.dataset.prop = 'text';
 		const input = document.createElement('input');
 		input.type = 'text';
 		input.value = spec.text || '';
+		input.dataset.initial = input.value;
+		row.addEventListener('focusin', () => showHelp('text', globalThis.GoFormsText.help('text', catalog[spec.type]?.Descriptions?.text, spec.type)));
 		const commit = () => {
-			post({ type: 'apply', ops: [{ op: 'setText', id: spec.id, text: input.value }] });
+			if (input.value !== spec.text) post({ type: 'apply', ops: [{ op: 'setText', id: spec.id, text: input.value }] });
 		};
 		input.addEventListener('change', commit);
 		input.addEventListener('keydown', (e) => {
@@ -3896,10 +4065,10 @@
 		const row = document.createElement('div');
 		row.className = 'prop-row';
 		const label = document.createElement('label');
-		label.textContent = title;
+		label.textContent = labelFor(title);
 		const ta = document.createElement('textarea');
 		ta.value = (spec.items || []).join('\n');
-		ta.placeholder = 'One item per line';
+		ta.placeholder = tr('Каждый пункт с новой строки', 'One item per line');
 		const commit = () => {
 			let items = ta.value.split('\n');
 			if (items.length && items[items.length - 1] === '') {
@@ -3913,7 +4082,7 @@
 		g.appendChild(row);
 		const hint = document.createElement('div');
 		hint.className = 'hint';
-		hint.textContent = 'One item per line.';
+		hint.textContent = tr('Каждый пункт с новой строки.', 'One item per line.');
 		g.appendChild(hint);
 		panel.appendChild(g);
 	}
@@ -3960,14 +4129,14 @@
 		const columns = gridColumnsOf(spec);
 		const col = columns[index];
 		if (!col) return;
-		const g = groupEl(`Column ${index + 1}: ${col.title || ''}`);
+		const g = groupEl(tr(`Столбец ${index + 1} · ${col.title || ''}`, `Column ${index + 1}: ${col.title || ''}`));
 		const commit = () => post({ type: 'apply', ops: [{ op: 'setColumns', id: spec.id, columns }] });
 		const row = (label, key, el, help) => {
 			const r = document.createElement('div');
 			r.className = 'prop-row';
 			r.dataset.prop = 'column.' + key;
 			const l = document.createElement('label');
-			l.textContent = label;
+			l.textContent = labelFor(label);
 			r.appendChild(l);
 			r.appendChild(el);
 			r.addEventListener('mouseenter', () => showHelp(label, help));
@@ -3989,7 +4158,7 @@
 			for (const o of options) {
 				const opt = document.createElement('option');
 				opt.value = o.value;
-				opt.textContent = o.label;
+				opt.textContent = labelFor(o.label);
 				sel.appendChild(opt);
 			}
 			sel.value = value || '';
@@ -4009,25 +4178,25 @@
 			commit();
 		};
 
-		row('HeaderText', 'title', text(col.title, (v) => { col.title = v; commit(); }), 'The caption in the column\'s header.');
+		row('HeaderText', 'title', text(col.title, (v) => { col.title = v; commit(); }), tr('Текст заголовка столбца.', 'The caption in the column\'s header.'));
 		row('ColumnType', 'kind', select(COLUMN_KINDS, col.kind, (v) => {
 			set('kind', v);
-		}), 'What the cells are: text, a button per row, or a check box.');
+		}), tr('Содержимое ячейки. Выберите текст, кнопку или флажок.', 'What the cells are: text, a button per row, or a check box.'));
 		if (col.kind === 'Button') {
-			row('Text', 'buttonText', text(col.buttonText, (v) => set('buttonText', v.trim())), 'The caption on every button; empty uses each cell\'s own value.');
+			row('Text', 'buttonText', text(col.buttonText, (v) => set('buttonText', v.trim())), tr('Текст на всех кнопках. Оставьте поле пустым, чтобы использовать значение ячейки.', 'The caption on every button; empty uses each cell\'s own value.'));
 		}
-		row('DataPropertyName', 'dataPropertyName', text(col.dataPropertyName, (v) => set('dataPropertyName', v.trim())), 'The field of a bound record this column shows.');
+		row('DataPropertyName', 'dataPropertyName', text(col.dataPropertyName, (v) => set('dataPropertyName', v.trim())), tr('Имя поля записи, которое показано в столбце.', 'The field of a bound record this column shows.'));
 		const width = document.createElement('input');
 		width.type = 'number';
 		width.min = '0';
 		width.value = col.width ? String(col.width) : '';
 		width.placeholder = '100';
 		width.addEventListener('change', () => set('width', Math.max(0, Number(width.value) || 0)));
-		row('Width', 'width', width, 'A fixed width in pixels. Setting one makes the column Fixed.');
-		row('AutoSizeMode', 'sizeMode', select(SIZE_MODES, col.sizeMode, (v) => set('sizeMode', v)), 'How this column is sized: a fixed width, the width of its content, or a share of what the others leave. Empty follows the grid\'s mode.');
-		row('Alignment', 'align', select(ALIGNS, col.align, (v) => set('align', v)), 'Where the column\'s text sits, header included.');
-		row('ReadOnly', 'readOnly', check(col.readOnly, (v) => set('readOnly', v)), 'Whether the cells of this column can be edited.');
-		row('Visible', 'hidden', check(!col.hidden, (v) => set('hidden', !v)), 'A hidden column keeps its data - Cell() still reads it - but is not drawn.');
+		row('Width', 'width', width, tr('Ширина в пикселях. Заданное значение включает режим Fixed.', 'A fixed width in pixels. Setting one makes the column Fixed.'));
+		row('AutoSizeMode', 'sizeMode', select(SIZE_MODES, col.sizeMode, (v) => set('sizeMode', v)), tr('Ширину можно задать в пикселях, по содержимому или по свободному месту. Пустое значение берёт настройку таблицы.', 'How this column is sized: a fixed width, the width of its content, or a share of what the others leave. Empty follows the grid\'s mode.'));
+		row('Alignment', 'align', select(ALIGNS, col.align, (v) => set('align', v)), tr('Выравнивание текста в столбце, включая заголовок.', 'Where the column\'s text sits, header included.'));
+		row('ReadOnly', 'readOnly', check(col.readOnly, (v) => set('readOnly', v)), tr('Запретить изменение ячеек этого столбца.', 'Whether the cells of this column can be edited.'));
+		row('Visible', 'hidden', check(!col.hidden, (v) => set('hidden', !v)), tr('Скрытые данные по-прежнему доступны через Cell().', 'A hidden column keeps its data - Cell() still reads it - but is not drawn.'));
 		panel.appendChild(g);
 	}
 
@@ -4052,7 +4221,7 @@
 
 		const add = document.createElement('button');
 		add.className = 'coll-add';
-		add.textContent = '+ Column';
+		add.textContent = tr('+ Столбец', '+ Column');
 		add.addEventListener('click', () => {
 			columns.push({ title: 'Column ' + (columns.length + 1) });
 			commit();
@@ -4062,8 +4231,8 @@
 		const hint = document.createElement('div');
 		hint.className = 'hint';
 		hint.textContent =
-			'A button column reports presses through CellButtonClick; an empty caption uses each cell’s own value. ' +
-			'A hidden column keeps its data — read it with Cell(row, col).';
+			tr('Нажатие кнопки вызывает CellButtonClick. Если подпись пуста, используется значение ячейки. ', 'A button column reports presses through CellButtonClick; an empty caption uses each cell’s own value. ') +
+			tr('Данные скрытого столбца доступны через Cell(row, col).', 'A hidden column keeps its data — read it with Cell(row, col).');
 		g.appendChild(hint);
 
 		panel.appendChild(g);
@@ -4084,7 +4253,7 @@
 		title.type = 'text';
 		title.className = 'coll-text';
 		title.value = col.title || '';
-		title.title = 'Header caption';
+		title.title = tr('Заголовок столбца', 'Header caption');
 		title.addEventListener('change', () => {
 			col.title = title.value;
 			commit();
@@ -4096,7 +4265,7 @@
 
 		const kind = document.createElement('select');
 		kind.className = 'coll-kind';
-		kind.title = 'What the cells in this column are';
+		kind.title = tr('Тип ячеек столбца', 'What the cells in this column are');
 		COLUMN_KINDS.forEach((k) => {
 			const o = document.createElement('option');
 			o.value = k.value;
@@ -4120,8 +4289,8 @@
 			caption.type = 'text';
 			caption.className = 'coll-handler';
 			caption.value = col.buttonText || '';
-			caption.placeholder = 'cell value';
-			caption.title = 'Caption on every button in this column; empty uses each cell’s own value.';
+			caption.placeholder = tr('значение ячейки', 'cell value');
+			caption.title = tr('Подпись кнопок. Пустое поле оставляет значение ячейки.', 'Caption on every button in this column; empty uses each cell’s own value.');
 			caption.addEventListener('change', () => {
 				col.buttonText = caption.value.trim();
 				commit();
@@ -4136,8 +4305,8 @@
 		dataProp.type = 'text';
 		dataProp.className = 'coll-field';
 		dataProp.value = col.dataPropertyName || '';
-		dataProp.placeholder = 'field';
-		dataProp.title = 'DataPropertyName: the field of a bound record this column shows';
+		dataProp.placeholder = tr('поле', 'field');
+		dataProp.title = tr('Имя поля источника данных (DataPropertyName)', 'DataPropertyName: the field of a bound record this column shows');
 		dataProp.addEventListener('change', () => {
 			col.dataPropertyName = dataProp.value.trim();
 			if (!col.dataPropertyName) delete col.dataPropertyName;
@@ -4148,15 +4317,15 @@
 		});
 		row.appendChild(dataProp);
 
-		row.appendChild(iconButton('⚙', 'Edit everything about this column: width, sizing, alignment, read-only', () => pickColumn(spec.id, i)));
+		row.appendChild(iconButton('⚙', tr('Настроить размер, выравнивание и доступ к столбцу', 'Edit everything about this column: width, sizing, alignment, read-only'), () => pickColumn(spec.id, i)));
 		row.appendChild(
-			iconButton(col.hidden ? '🚫' : '👁', col.hidden ? 'Hidden: shown in code only' : 'Visible', () => {
+			iconButton(col.hidden ? '🚫' : '👁', col.hidden ? tr('Столбец скрыт', 'Hidden: shown in code only') : labelFor('Visible'), () => {
 				col.hidden = !col.hidden;
 				commit();
 			})
 		);
 		row.appendChild(
-			iconButton('⌫', 'Delete this column', () => {
+			iconButton('⌫', tr('Удалить столбец', 'Delete this column'), () => {
 				if (columns.length <= 1) return; // a grid with no columns is an empty box
 				columns.splice(i, 1);
 				commit();
@@ -4218,7 +4387,7 @@
 		if (spec.collectionReadOnly) {
 			const note = document.createElement('div');
 			note.className = 'hint';
-			note.textContent = `These ${cd.Label.toLowerCase()} are built by code the designer can't regenerate (a computed title, or a node hanging off an unknown variable), so they are shown read-only. Edit them in the .go file.`;
+			note.textContent = tr(`Содержимое коллекции вычисляется в коде. Измените его в файле Go.`, `These ${cd.Label.toLowerCase()} are built by code the designer can't regenerate (a computed title, or a node hanging off an unknown variable), so they are shown read-only. Edit them in the .go file.`);
 			g.appendChild(note);
 			for (const item of items) {
 				const row = document.createElement('div');
@@ -4257,7 +4426,7 @@
 
 		const addBtn = document.createElement('button');
 		addBtn.className = 'coll-add';
-		addBtn.textContent = `+ ${singular(cd.Label)}`;
+		addBtn.textContent = tr(`+ ${labelFor(singular(cd.Label))}`, `+ ${singular(cd.Label)}`);
 		addBtn.addEventListener('click', () => {
 			// New items land at the depth of the one above, so adding to a
 			// nested branch keeps you in that branch.
@@ -4270,7 +4439,7 @@
 		if (cd.Separator) {
 			const sepBtn = document.createElement('button');
 			sepBtn.className = 'coll-add';
-			sepBtn.textContent = '+ Separator';
+			sepBtn.textContent = tr('+ Разделитель', '+ Separator');
 			sepBtn.addEventListener('click', () => {
 				items.push({ text: '', kind: 'separator' });
 				commit();
@@ -4282,8 +4451,8 @@
 		const hint = document.createElement('div');
 		hint.className = 'hint';
 		hint.textContent = cd.Tree
-			? 'Drag a row to reorder. ⇥ and ⇤ nest a node under the one above it.'
-			: 'Drag a row to reorder.';
+			? tr('Перетащите строку, чтобы изменить порядок. Кнопки ⇥ и ⇤ меняют уровень вложенности.', 'Drag a row to reorder. ⇥ and ⇤ nest a node under the one above it.')
+			: tr('Перетащите строку, чтобы изменить порядок.', 'Drag a row to reorder.');
 		g.appendChild(hint);
 
 		panel.appendChild(g);
@@ -4313,7 +4482,7 @@
 		if (item.kind === 'separator') {
 			const sep = document.createElement('span');
 			sep.className = 'coll-sep-label';
-			sep.textContent = 'separator';
+			sep.textContent = tr('разделитель', 'separator');
 			row.appendChild(sep);
 		} else {
 			const text = document.createElement('input');
@@ -4337,7 +4506,7 @@
 				handler.className = 'coll-handler';
 				handler.value = item.handler || '';
 				handler.placeholder = handlerNameFor(spec, item, i);
-				handler.title = 'Method called when this button is clicked; leave empty for none.';
+				handler.title = tr('Имя обработчика нажатия. Оставьте поле пустым, если он не нужен.', 'Method called when this button is clicked; leave empty for none.');
 				handler.addEventListener('change', () => {
 					item.handler = handler.value.trim();
 					commit();
@@ -4351,8 +4520,8 @@
 				wire.className = 'coll-btn';
 				wire.textContent = item.handler ? '→' : '⚡';
 				wire.title = item.handler
-					? `Jump to ${item.handler}()`
-					: 'Create and wire a click handler for this button';
+					? tr(`Перейти к ${item.handler}()`, `Jump to ${item.handler}()`)
+					: tr('Создать и назначить обработчик нажатия', 'Create and wire a click handler for this button');
 				wire.addEventListener('click', () => {
 					if (item.handler) {
 						post({ type: 'gotoHandler', id: spec.id, event: 'Click', handler: item.handler });
@@ -4367,7 +4536,7 @@
 
 		if (cd.InCtor && item.kind !== 'separator' && !(cd.TopLevel && depths && depths[i] === 0)) {
 			row.appendChild(
-				iconButton(item.disabled ? '⊘' : '✓', item.disabled ? 'Disabled - click to enable' : 'Enabled - click to disable', () => {
+				iconButton(item.disabled ? '⊘' : '✓', item.disabled ? tr('Отключено. Щёлкните для включения', 'Disabled - click to enable') : tr('Включено. Щёлкните для отключения', 'Enabled - click to disable'), () => {
 					item.disabled = !item.disabled;
 					if (!item.disabled) delete item.disabled;
 					commit();
@@ -4377,13 +4546,13 @@
 
 		if (cd.Tree) {
 			row.appendChild(
-				iconButton('⇤', 'Move out one level', () => {
+				iconButton('⇤', tr('Поднять на один уровень', 'Move out one level'), () => {
 					item.depth = Math.max(0, (depths[i] || 0) - 1);
 					commit();
 				})
 			);
 			row.appendChild(
-				iconButton('⇥', 'Nest under the row above', () => {
+				iconButton('⇥', tr('Вложить в предыдущий пункт', 'Nest under the row above'), () => {
 					item.depth = (depths[i] || 0) + 1;
 					commit();
 				})
@@ -4391,7 +4560,7 @@
 		}
 
 		row.appendChild(
-			iconButton('⌫', `Delete this ${singular(cd.Label).toLowerCase()}`, () => {
+			iconButton('⌫', tr(`Удалить элемент`, `Delete this ${singular(cd.Label).toLowerCase()}`), () => {
 				items.splice(i, 1);
 				commit();
 			})
@@ -4429,7 +4598,7 @@
 		const b = document.createElement('button');
 		b.className = 'coll-btn';
 		b.textContent = glyph;
-		b.title = title;
+		b.title = labelFor(title);
 		b.addEventListener('click', onClick);
 		return b;
 	}
@@ -4439,7 +4608,7 @@
 	function propKind(desc, prop) {
 		if (desc && desc.Kinds && desc.Kinds[prop]) return desc.Kinds[prop];
 		// "checked" predates the Kinds map and is a bool everywhere it appears.
-		if (prop === 'checked') return 'bool';
+		if (prop === 'checked' || prop === 'centerOnScreen') return 'bool';
 		return 'string';
 	}
 
@@ -4490,21 +4659,24 @@
 		row.className = 'prop-row';
 		row.dataset.prop = prop;
 		const label = document.createElement('label');
-		label.textContent = prop;
+		label.textContent = tr(globalThis.GoFormsText.name(prop), prop);
+		label.title = prop;
 		const set = spec.props && spec.props[prop] !== undefined && spec.props[prop] !== '';
 		const resettable = set && !(desc && desc.CtorProps && desc.CtorProps.includes(prop));
 		if (resettable) label.classList.add('modified');
 		row.appendChild(label);
-		row.appendChild(propEditor(spec, desc, prop));
+		const editor = propEditor(spec, desc, prop);
+		editor.setAttribute('aria-label', label.textContent + ' (' + prop + ')');
+		row.appendChild(editor);
 		if (resettable) {
 			const reset = document.createElement('button');
 			reset.className = 'reset-btn';
 			reset.textContent = '↺';
-			reset.title = 'Reset to the default (deletes the line that sets it)';
+			reset.title = tr('Вернуть значение по умолчанию и убрать соответствующую строку из кода', 'Reset to the default (deletes the line that sets it)');
 			reset.addEventListener('click', () => post({ type: 'apply', ops: [{ op: 'resetProp', id: spec.id, prop }] }));
 			row.appendChild(reset);
 		}
-		const help = desc && desc.Descriptions && desc.Descriptions[prop];
+		const help = globalThis.GoFormsText.help(prop, desc?.Descriptions?.[prop], spec.type);
 		if (help) row.title = help;
 		row.addEventListener('mouseenter', () => showHelp(prop, help));
 		row.addEventListener('focusin', () => showHelp(prop, help));
@@ -4513,7 +4685,7 @@
 
 	// showHelp fills the box under the property panel with what the property
 	// or event under the mouse does.
-	function showHelp(name, text) {
+	function showHelp(name, text, handler) {
 		const box = $('prop-help');
 		if (!box) return;
 		box.innerHTML = '';
@@ -4523,6 +4695,18 @@
 		t.textContent = text || '';
 		box.appendChild(b);
 		box.appendChild(t);
+		const spec = selectedId ? findControl(selectedId) : null;
+		const desc = spec ? catalog[spec.type] : catalog.Form;
+		const recv = model.recvVar || 'f';
+		const ref = spec ? recv + '.' + spec.id : recv;
+		const setter = Object.entries(desc?.Setters || {}).find(([, v]) => v === name);
+		if (handler) {
+			node(box, 'code', '', `${ref}.${name}.Handle(${recv}.${handler})`);
+		} else if (setter) {
+			const kind = propKind(desc, name);
+			const sample = { bool: 'true', number: '1', string: '"…"', enum: 'goforms.' + desc.Enums?.[name]?.[0] }[kind];
+			node(box, 'code', '', `${ref}.${setter[0]}(${sample || '…'})`);
+		}
 	}
 
 	// propEditor is the editor for one property, by its kind: a checkbox, a
@@ -4555,7 +4739,7 @@
 			const input = document.createElement('input');
 			input.type = 'checkbox';
 			// visible and enabled are true until something says otherwise.
-			const dflt = prop === 'visible' || prop === 'enabled' ? 'true' : 'false';
+			const dflt = prop === 'visible' || (prop === 'enabled' && spec.type !== 'Timer') ? 'true' : 'false';
 			input.checked = (current || dflt) === 'true';
 			input.addEventListener('change', () => send(input.checked ? 'true' : 'false'));
 			return input;
@@ -4568,7 +4752,7 @@
 			if (!current) {
 				const blank = document.createElement('option');
 				blank.value = '';
-				blank.textContent = '(default)';
+				blank.textContent = tr('(по умолчанию)', '(default)');
 				select.appendChild(blank);
 			}
 			for (const v of values) {
@@ -4621,7 +4805,7 @@
 			const input = textInput('text', current, (v) => {
 				if (v.trim() !== '') send(v.trim());
 			});
-			input.placeholder = 'all, or left, top, right, bottom';
+			input.placeholder = tr('все или слева, сверху, справа, снизу', 'all, or left, top, right, bottom');
 			return input;
 		}
 		return textInput('text', current, send);
@@ -4633,7 +4817,7 @@
 		const select = document.createElement('select');
 		const none = document.createElement('option');
 		none.value = '';
-		none.textContent = '(none)';
+		none.textContent = tr('(нет)', '(none)');
 		select.appendChild(none);
 		const ids = model.controls.filter((c) => c.type === type).map((c) => c.id);
 		for (const id of ids) {
@@ -4644,7 +4828,7 @@
 			select.appendChild(o);
 		}
 		select.value = current || '';
-		if (!ids.length) select.title = `Add a ${type} from the toolbox first`;
+		if (!ids.length) select.title = tr(`Сначала добавьте ${type} с панели элементов`, `Add a ${type} from the toolbox first`);
 		select.addEventListener('change', () => {
 			if (select.value) send(select.value);
 			else post({ type: 'apply', ops: [{ op: 'resetProp', id: spec.id, prop }] });
@@ -4667,12 +4851,12 @@
 		}
 		const name = document.createElement('span');
 		name.className = 'image-name';
-		name.textContent = current || '(none)';
+		name.textContent = current || tr('(нет)', '(none)');
 		wrap.appendChild(name);
 		const pick = document.createElement('button');
 		pick.className = 'coll-btn';
 		pick.textContent = '…';
-		pick.title = 'Choose a picture - it is copied into the form\'s folder and embedded in the binary';
+		pick.title = tr('Выбрать изображение. Оно скопируется в папку формы и войдёт в приложение', 'Choose a picture - it is copied into the form\'s folder and embedded in the binary');
 		pick.addEventListener('click', () => post({ type: 'pickImage', id: spec.id, prop }));
 		wrap.appendChild(pick);
 		return wrap;
@@ -4690,7 +4874,7 @@
 				row.className = 'prop-row';
 				row.dataset.prop = 'toolTip.' + tip.id;
 				const label = document.createElement('label');
-				label.textContent = `ToolTip on ${tip.id}`;
+				label.textContent = tr(`Подсказка ${tip.id}`, `ToolTip on ${tip.id}`);
 				const current = (spec.toolTips && spec.toolTips[tip.id]) || '';
 				if (current) label.classList.add('modified');
 				const input = document.createElement('input');
@@ -4703,7 +4887,7 @@
 				});
 				row.appendChild(label);
 				row.appendChild(input);
-				row.addEventListener('mouseenter', () => showHelp(`ToolTip on ${tip.id}`, 'The text shown when the mouse rests on the control. Empty shows none.'));
+				row.addEventListener('mouseenter', () => showHelp(tr(`Подсказка ${tip.id}`, `ToolTip on ${tip.id}`), tr('Подсказка при наведении. Чтобы убрать её, оставьте поле пустым.', 'The text shown when the mouse rests on the control. Empty shows none.')));
 				g.appendChild(row);
 			}
 			panel.appendChild(g);
@@ -4716,7 +4900,7 @@
 		if (!sources.length) {
 			const hint = document.createElement('div');
 			hint.className = 'hint';
-			hint.textContent = 'Add a BindingSource from the toolbox (Data) to bind this control to a field of a record.';
+			hint.textContent = tr('Чтобы связать элемент с полем записи, добавьте BindingSource из раздела «Данные».', 'Add a BindingSource from the toolbox (Data) to bind this control to a field of a record.');
 			g.appendChild(hint);
 			panel.appendChild(g);
 			return;
@@ -4727,12 +4911,12 @@
 			row.className = 'prop-row';
 			row.dataset.prop = 'binding.' + prop;
 			const label = document.createElement('label');
-			label.textContent = prop;
+			label.textContent = labelFor(prop);
 			if (b) label.classList.add('modified');
 			const source = document.createElement('select');
 			const none = document.createElement('option');
 			none.value = '';
-			none.textContent = '(none)';
+			none.textContent = tr('(нет)', '(none)');
 			source.appendChild(none);
 			for (const src of sources) {
 				const o = document.createElement('option');
@@ -4744,7 +4928,7 @@
 			const member = document.createElement('input');
 			member.type = 'text';
 			member.className = 'binding-member';
-			member.placeholder = 'Field';
+			member.placeholder = tr('Поле', 'Field');
 			member.value = b ? b.member : '';
 			member.dataset.initial = member.value;
 			const commit = () => {
@@ -4760,7 +4944,7 @@
 			row.appendChild(label);
 			row.appendChild(source);
 			row.appendChild(member);
-			row.addEventListener('mouseenter', () => showHelp(`${prop} binding`, `Shows the field of the BindingSource's current record, and writes it back when the user changes it.`));
+			row.addEventListener('mouseenter', () => showHelp(tr(`Привязка ${prop}`, `${prop} binding`), tr(`Показывает поле текущей записи BindingSource и сохраняет изменения пользователя.`, `Shows the field of the BindingSource's current record, and writes it back when the user changes it.`)));
 			g.appendChild(row);
 		}
 		panel.appendChild(g);
@@ -4790,7 +4974,7 @@
 			const side = v.replace(/^Anchor/, '');
 			const bar = document.createElement('button');
 			bar.className = 'anchor-bar ' + side.toLowerCase() + (on.has(v) ? ' on' : '');
-			bar.title = side;
+			bar.title = labelFor(side);
 			bar.dataset.side = side;
 			bar.addEventListener('click', () => {
 				if (on.has(v)) on.delete(v);
@@ -4814,9 +4998,9 @@
 			const place = v.replace(/^Dock/, '');
 			const b = document.createElement('button');
 			b.className = 'dock-cell ' + place.toLowerCase() + (value === v ? ' on' : '');
-			b.title = place;
+			b.title = labelFor(place);
 			b.dataset.dock = v;
-			b.textContent = place === 'None' ? 'None' : '';
+			b.textContent = place === 'None' ? labelFor('None') : '';
 			b.addEventListener('click', () => send(v));
 			grid.appendChild(b);
 		}
@@ -4841,7 +5025,7 @@
 		const swatch = document.createElement('button');
 		swatch.className = 'color-swatch' + (current ? '' : ' unset');
 		swatch.style.background = cssColor(current) || '';
-		swatch.title = current ? current : 'Not set: the theme\'s color';
+		swatch.title = current ? current : tr('Используется цвет темы', 'Not set: the theme\'s color');
 		const hex = textInput('text', current, (v) => {
 			const t = v.trim();
 			if (/^#?[0-9a-f]{6}([0-9a-f]{2})?$/i.test(t)) send(t.startsWith('#') ? t.toLowerCase() : '#' + t.toLowerCase());
@@ -4851,7 +5035,7 @@
 		const native = document.createElement('input');
 		native.type = 'color';
 		native.value = current ? current.slice(0, 7) : '#000000';
-		native.title = 'Pick a color';
+		native.title = tr('Выбрать цвет', 'Pick a color');
 		native.addEventListener('change', () => send(native.value.toLowerCase()));
 		swatch.addEventListener('click', () => {
 			const open = wrap.querySelector('.color-palette');
@@ -4892,7 +5076,7 @@
 		for (const name of FONT_FAMILIES.includes(f.family) ? FONT_FAMILIES : FONT_FAMILIES.concat([f.family])) {
 			const o = document.createElement('option');
 			o.value = name;
-			o.textContent = name || '(theme)';
+			o.textContent = name || tr('(из темы)', '(theme)');
 			if (name === f.family) o.selected = true;
 			family.appendChild(o);
 		}
@@ -4943,7 +5127,7 @@
 		const autoRow = document.createElement('div');
 		autoRow.className = 'prop-row';
 		const autoLabel = document.createElement('label');
-		autoLabel.textContent = 'Next free cell';
+		autoLabel.textContent = tr('Следующая свободная ячейка', 'Next free cell');
 		const autoBox = document.createElement('input');
 		autoBox.type = 'checkbox';
 		autoBox.checked = auto;
@@ -4966,7 +5150,7 @@
 			row.className = 'prop-row';
 			row.dataset.prop = 'cell.' + key;
 			const l = document.createElement('label');
-			l.textContent = label;
+			l.textContent = labelFor(label);
 			const input = numberInput(value);
 			input.min = String(min);
 			input.max = String(max);
@@ -5000,7 +5184,7 @@
 		if (spec.tableReadOnly) {
 			const note = document.createElement('div');
 			note.className = 'hint';
-			note.textContent = 'The column and row styles are built by code this designer cannot regenerate; edit them in the .go file.';
+			note.textContent = tr('Размеры столбцов и строк вычисляются в коде. Измените их в файле Go.', 'The column and row styles are built by code this designer cannot regenerate; edit them in the .go file.');
 			g.appendChild(note);
 			panel.appendChild(g);
 			return;
@@ -5012,7 +5196,7 @@
 		for (const which of ['columns', 'rows']) {
 			const head = document.createElement('div');
 			head.className = 'hint';
-			head.textContent = which === 'columns' ? 'Columns' : 'Rows';
+			head.textContent = labelFor(which === 'columns' ? 'Columns' : 'Rows');
 			g.appendChild(head);
 			lists[which].forEach((t, i) => {
 				const row = document.createElement('div');
@@ -5054,7 +5238,7 @@
 			});
 			const add = document.createElement('button');
 			add.className = 'coll-add';
-			add.textContent = which === 'columns' ? '+ Column' : '+ Row';
+			add.textContent = which === 'columns' ? tr('+ Столбец', '+ Column') : tr('+ Строка', '+ Row');
 			add.addEventListener('click', () => editTableTrack(spec, which, lists[which].length, 'insert'));
 			g.appendChild(add);
 		}
@@ -5097,7 +5281,8 @@
 		const hint = document.createElement('div');
 		hint.className = 'hint';
 		hint.style.marginBottom = '10px';
-		hint.textContent = 'Select a control on the canvas to edit it instead.';
+		hint.classList.add('form-hint');
+		hint.textContent = tr('Выберите элемент на форме, чтобы изменить его свойства.', 'Select a control on the canvas to edit it instead.');
 		panel.appendChild(hint);
 
 		const g = groupEl('Form');
@@ -5113,7 +5298,8 @@
 		titleRow.className = 'prop-row';
 		const titleLabel = document.createElement('span');
 		titleLabel.className = 'prop-name';
-		titleLabel.textContent = 'Title';
+		titleLabel.textContent = labelFor('Title');
+		titleRow.dataset.prop = 'Title';
 		titleRow.appendChild(titleLabel);
 		const titleInput = document.createElement('input');
 		titleInput.type = 'text';
@@ -5139,7 +5325,8 @@
 			row.className = 'prop-row';
 			const label = document.createElement('span');
 			label.className = 'prop-name';
-			label.textContent = name;
+			label.textContent = labelFor(name);
+			row.dataset.prop = name;
 			row.appendChild(label);
 			const input = document.createElement('input');
 			input.type = 'number';
@@ -5192,76 +5379,58 @@
 
 	function appendEventsGroup(panel, spec, events, desc) {
 		const g = groupEl('Events');
-		// The tool lists a control's own events first, then the ones every
-		// control inherits from ControlBase, and reports where the boundary
-		// is - so this panel never has to know how many base events exist.
-		const ownCount = (desc && desc.OwnEventCount) || 0;
-
-		for (let i = 0; i < events.length; i++) {
-			const eventName = events[i];
-			if (i === ownCount && ownCount > 0) {
-				const sep = document.createElement('div');
-				sep.className = 'hint';
-				sep.style.margin = '8px 0 4px';
-				sep.textContent = 'Inherited from Control';
-				g.appendChild(sep);
-			}
-			const current = (spec.events && spec.events[eventName]) || '';
-			const row = document.createElement('div');
-			row.className = 'event-row' + (current ? ' wired' : '');
+		node(g, 'div', 'hint', tr('Дважды щёлкните событие или нажмите Enter в поле, чтобы открыть обработчик.',
+			'Double-click an event or press Enter in its field to open the handler.'));
+		const ownCount = desc?.OwnEventCount || 0;
+		for (const [i, eventName] of events.entries()) {
+			if (i === ownCount && ownCount > 0) node(g, 'div', 'hint', tr('Унаследовано от Control', 'Inherited from Control'));
+			const current = spec.events?.[eventName] || '';
+			const row = node(g, 'div', 'event-row' + (current ? ' wired' : ''));
 			row.dataset.prop = 'event.' + eventName;
-			const help = desc && desc.Descriptions && desc.Descriptions[eventName];
+			const help = globalThis.GoFormsText.help(eventName, desc?.Descriptions?.[eventName], spec.type);
+			const paramType = desc?.EventArgs?.[eventName] || 'EventArgs';
 			if (help) row.title = help;
-			row.addEventListener('mouseenter', () => showHelp(eventName, help));
-
-			const label = document.createElement('span');
-			label.className = 'event-name';
-			label.textContent = eventName + (current ? ' ✓' : '');
-			row.appendChild(label);
-
-			const input = document.createElement('input');
+			const label = node(row, 'span', 'event-name', eventName + (current ? ' ✓' : ''));
+			const input = node(row, 'input');
 			input.type = 'text';
+			input.spellcheck = false;
 			input.value = current;
+			input.dataset.initial = current;
 			input.placeholder = `${spec.idLabel || spec.id}_${eventName}`;
-			row.appendChild(input);
-
-			const btn = document.createElement('button');
-			btn.className = 'wire-btn';
-			btn.textContent = 'Wire';
-			btn.addEventListener('click', () => {
-				const handler = input.value.trim() || input.placeholder;
-				// paramType decides the generated stub's signature, so it
-				// comes from the tool's catalog rather than a guess here.
-				// The catalog names types bare ("MouseEventArgs"); the tool
-				// adds the goforms qualifier when it writes the stub.
-				const paramType = (desc && desc.EventArgs && desc.EventArgs[eventName]) || 'EventArgs';
-				post({ type: 'wireEvent', id: spec.id, event: eventName, handler, paramType });
+			input.setAttribute('aria-label', tr(`Обработчик ${eventName}`, `${eventName} handler`));
+			input.title = current || input.placeholder;
+			const name = () => input.value.trim() || input.placeholder;
+			const show = () => showHelp(eventName, help, name());
+			row.addEventListener('mouseenter', show);
+			row.addEventListener('focusin', show);
+			const go = () => post({ type: 'gotoHandler', id: spec.id, event: eventName, handler: current });
+			const wire = () => {
+				const handler = name();
+				if (!validName(handler)) {
+					showToast(tr('Введите допустимое имя метода Go.', 'Enter a valid Go method name.'), 'error');
+					input.focus();
+					return;
+				}
+				if (current === handler) return go();
+				post({ type: 'wireEvent', id: spec.id, event: eventName, handler, paramType, reveal: true });
+			};
+			label.addEventListener('dblclick', wire);
+			input.addEventListener('dblclick', wire);
+			input.addEventListener('keydown', e => {
+				if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); wire(); }
+				if (e.key === 'Escape') { input.value = current; input.blur(); }
 			});
-			row.appendChild(btn);
-
+			const add = actionButton(row, '', 'lightning', tr('Назначить и открыть обработчик', 'Assign and open handler'), wire);
+			add.className = 'wire-btn';
 			if (current) {
-				const gotoBtn = document.createElement('button');
-				gotoBtn.className = 'goto-btn';
-				gotoBtn.textContent = 'Go to';
-				gotoBtn.title = `Jump to ${current}(...) in its source file`;
-				gotoBtn.addEventListener('click', () => {
-					post({ type: 'gotoHandler', id: spec.id, event: eventName, handler: current });
-				});
-				row.appendChild(gotoBtn);
-
-				// Unwiring keeps the method, as Visual Studio does when an
-				// event is cleared: the code someone wrote in it is theirs.
-				const unwire = document.createElement('button');
-				unwire.className = 'unwire-btn';
-				unwire.textContent = '✕';
-				unwire.title = `Unwire ${current} (the method stays in the code)`;
-				unwire.addEventListener('click', () => {
-					post({ type: 'apply', ops: [{ op: 'removeEvent', id: spec.id, event: eventName }] });
-				});
-				row.appendChild(unwire);
+				add.hidden = true;
+				const jump = actionButton(row, '', 'open', tr(`Перейти к ${current}`, `Go to ${current}`), go);
+				jump.className = 'goto-btn';
+				input.addEventListener('input', () => { add.hidden = name() === current; jump.hidden = !add.hidden; });
+				const remove = actionButton(row, '', 'close', tr(`Отключить ${current}. Код метода сохранится.`, `Unwire ${current}. Keep the method in the code.`),
+					() => post({ type: 'apply', ops: [{ op: 'removeEvent', id: spec.id, event: eventName }] }));
+				remove.className = 'unwire-btn';
 			}
-
-			g.appendChild(row);
 		}
 		panel.appendChild(g);
 	}
@@ -5272,8 +5441,8 @@
 	function appendDeleteButton(panel, spec) {
 		const btn = document.createElement('button');
 		btn.className = 'delete-btn';
-		btn.textContent = selectedIds.size > 1 ? `Delete ${selectedIds.size} controls` : `Delete ${spec.id}`;
-		btn.title = 'Del — undo with Ctrl+Z';
+		btn.textContent = selectedIds.size > 1 ? tr(`Удалить выделенные элементы (${selectedIds.size})`, `Delete ${selectedIds.size} controls`) : tr(`Удалить ${spec.id}`, `Delete ${spec.id}`);
+		btn.title = tr('Удалить (Del). Отменить удаление можно с помощью Ctrl+Z', 'Del — undo with Ctrl+Z');
 		btn.addEventListener('click', deleteSelection);
 		panel.appendChild(btn);
 	}
@@ -5308,6 +5477,7 @@
 	// outlives every render.
 	window.addEventListener('mousedown', (e) => {
 		const t = e.target;
+		bench.closeMenu(t);
 		if (t && t.closest && (t.closest('.ctx-menu') || t.closest('.smart-panel') || t.closest('.smart-glyph'))) return;
 		closePopups();
 	});
@@ -5334,7 +5504,7 @@
 			row.className = 'ctx-item' + (enabled === false ? ' disabled' : '');
 			const l = document.createElement('span');
 			l.className = 'ctx-label';
-			l.textContent = label;
+			l.textContent = labelFor(label);
 			const k = document.createElement('span');
 			k.className = 'ctx-keys';
 			k.textContent = keys || '';
@@ -5373,24 +5543,25 @@
 			item('Send to Back', '', () => zorder(false), canvasSel);
 		}
 		if (spec && spec.parent && findControl(spec.parent)) {
-			item(`Select ${spec.parent}`, 'Esc', selectParent);
+			item(tr(`Выбрать ${spec.parent}`, `Select ${spec.parent}`), 'Esc', selectParent);
 		}
 		const table = spec && spec.type === 'TableLayoutPanel' ? spec : spec && spec.parent && !spec.parentSlot && (findControl(spec.parent) || {}).type === 'TableLayoutPanel' ? findControl(spec.parent) : null;
 		if (table && !table.tableReadOnly) {
 			const at = cell || (spec !== table ? effectiveCell(spec) : null) || { column: 0, row: 0 };
 			sep();
-			item(`Insert Column Before ${at.column + 1}`, '', () => editTableTrack(table, 'columns', at.column, 'insert'));
-			item(`Insert Column After ${at.column + 1}`, '', () => editTableTrack(table, 'columns', at.column + 1, 'insert'));
-			item(`Delete Column ${at.column + 1}`, '', () => editTableTrack(table, 'columns', at.column, 'delete'), tracksOf(table, 'columns').length > 1);
-			item(`Insert Row Above ${at.row + 1}`, '', () => editTableTrack(table, 'rows', at.row, 'insert'));
-			item(`Insert Row Below ${at.row + 1}`, '', () => editTableTrack(table, 'rows', at.row + 1, 'insert'));
-			item(`Delete Row ${at.row + 1}`, '', () => editTableTrack(table, 'rows', at.row, 'delete'), tracksOf(table, 'rows').length > 1);
+			item(tr(`Вставить перед столбцом ${at.column + 1}`, `Insert Column Before ${at.column + 1}`), '', () => editTableTrack(table, 'columns', at.column, 'insert'));
+			item(tr(`Вставить после столбца ${at.column + 1}`, `Insert Column After ${at.column + 1}`), '', () => editTableTrack(table, 'columns', at.column + 1, 'insert'));
+			item(tr(`Удалить столбец ${at.column + 1}`, `Delete Column ${at.column + 1}`), '', () => editTableTrack(table, 'columns', at.column, 'delete'), tracksOf(table, 'columns').length > 1);
+			item(tr(`Вставить выше строки ${at.row + 1}`, `Insert Row Above ${at.row + 1}`), '', () => editTableTrack(table, 'rows', at.row, 'insert'));
+			item(tr(`Вставить ниже строки ${at.row + 1}`, `Insert Row Below ${at.row + 1}`), '', () => editTableTrack(table, 'rows', at.row + 1, 'insert'));
+			item(tr(`Удалить строку ${at.row + 1}`, `Delete Row ${at.row + 1}`), '', () => editTableTrack(table, 'rows', at.row, 'delete'), tracksOf(table, 'rows').length > 1);
 		}
 		sep();
-		item((locked ? '✓ ' : '') + 'Lock Controls', '', () => setLocked(!locked));
-		item((tabOrderMode ? '✓ ' : '') + 'Tab Order', '', () => setTabOrderMode(!tabOrderMode));
+		item((locked ? '✓ ' : '') + labelFor('Lock Controls'), '', () => setLocked(!locked));
+		item((tabOrderMode ? '✓ ' : '') + labelFor('Tab Order'), '', () => setTabOrderMode(!tabOrderMode));
 		sep();
-		item('Properties', '', () => showTab('properties'));
+		item('Properties', 'Alt+2', () => showProperties());
+		item('Events', 'Alt+3', () => setInspectorMode('events'));
 
 		menu.style.left = (e.clientX || 0) + 'px';
 		menu.style.top = (e.clientY || 0) + 'px';
@@ -5418,7 +5589,7 @@
 		if (action === 'delete') {
 			const inIt = cells.find(({ cell }) => cell && at(cell) === index && span(cell) === 1);
 			if (inIt) {
-				showToast(`${inIt.spec.id} is in ${isCol ? 'column' : 'row'} ${index + 1}; move or delete it first`, 'error');
+				showToast(tr(`Сначала переместите или удалите ${inIt.spec.id}. Элемент занимает ${isCol ? 'столбец' : 'строку'} ${index + 1}.`, `${inIt.spec.id} is in ${isCol ? 'column' : 'row'} ${index + 1}; move or delete it first`), 'error');
 				return;
 			}
 		}
@@ -5487,7 +5658,7 @@
 		const glyph = document.createElement('div');
 		glyph.className = 'smart-glyph' + (smartOpen === spec.id ? ' on' : '');
 		glyph.textContent = '◂';
-		glyph.title = `${spec.type} Tasks`;
+		glyph.title = tr(`Действия · ${spec.type}`, `${spec.type} Tasks`);
 		glyph.addEventListener('mousedown', (e) => {
 			e.stopPropagation();
 			e.preventDefault();
@@ -5518,7 +5689,7 @@
 		if (cd && cd.ItemSlot && !spec.collectionReadOnly) {
 			const one = cd.Label.replace(/s$/, '');
 			out.push({
-				label: `Add ${one}`,
+				label: tr(`Добавить ${one === 'Tab' ? 'вкладку' : 'страницу'}`, `Add ${one}`),
 				run: () => {
 					const items = collectionOf(spec).concat([{ text: `${one} ${collectionOf(spec).length + 1}` }]);
 					pageChoice[spec.id] = items.length - 1;
@@ -5527,7 +5698,7 @@
 			});
 			if (collectionOf(spec).length > 1) {
 				out.push({
-					label: `Remove ${one}`,
+					label: tr(`Удалить ${one === 'Tab' ? 'вкладку' : 'страницу'}`, `Remove ${one}`),
 					run: () => {
 						const shown = Math.min(pageChoice[spec.id] || 0, collectionOf(spec).length - 1);
 						const items = collectionOf(spec).filter((_, i) => i !== shown);
@@ -5555,7 +5726,7 @@
 			out.push({ label: 'Edit Items…', run: () => revealGroup('Items') });
 		}
 		if (spec.type === 'ListView') out.push({ label: 'Edit Columns…', run: () => revealGroup('Columns') });
-		if (cd && !cd.ItemSlot) out.push({ label: `Edit ${cd.Label}…`, run: () => revealGroup(cd.Label) });
+		if (cd && !cd.ItemSlot) out.push({ label: tr(`Изменить коллекцию «${labelFor(cd.Label)}»…`, `Edit ${cd.Label}…`), run: () => revealGroup(cd.Label) });
 		if (spec.type === 'TableLayoutPanel' && !spec.tableReadOnly) {
 			out.push({ label: 'Add Column', run: () => editTableTrack(spec, 'columns', tracksOf(spec, 'columns').length, 'insert') });
 			out.push({ label: 'Add Row', run: () => editTableTrack(spec, 'rows', tracksOf(spec, 'rows').length, 'insert') });
@@ -5577,7 +5748,7 @@
 		panel.className = 'smart-panel';
 		const title = document.createElement('div');
 		title.className = 'smart-title';
-		title.textContent = `${spec.type} Tasks`;
+		title.textContent = tr(`Действия · ${spec.type}`, `${spec.type} Tasks`);
 		panel.appendChild(title);
 		for (const a of smartActions(spec)) {
 			const line = document.createElement('div');
@@ -5585,7 +5756,7 @@
 			if (a.run) {
 				const link = document.createElement('button');
 				link.className = 'smart-link';
-				link.textContent = a.label;
+				link.textContent = labelFor(a.label);
 				link.addEventListener('click', () => {
 					closePopups();
 					a.run();
@@ -5593,7 +5764,7 @@
 				line.appendChild(link);
 			} else {
 				const label = document.createElement('span');
-				label.textContent = a.label;
+				label.textContent = labelFor(a.label);
 				line.appendChild(label);
 				line.appendChild(propEditor(spec, desc, a.prop));
 			}
@@ -5608,10 +5779,12 @@
 	// revealGroup brings one group of the properties panel into view - what
 	// "Edit Columns…" and the like do.
 	function revealGroup(title) {
-		showTab('properties');
+		showProperties();
 		const panel = $('properties-panel');
 		const g = panel ? [...panel.querySelectorAll('.prop-group')].find((x) => x.dataset.group === title) : null;
 		if (g) {
+			collapsedProps.delete(title);
+			filterProperties();
 			g.classList.add('flash');
 			if (g.scrollIntoView) g.scrollIntoView({ block: 'start' });
 			setTimeout(() => g.classList.remove('flash'), 900);
@@ -5633,12 +5806,31 @@
 	function renderOutline() {
 		const host = $('outline-panel');
 		if (!host || !model || !catalog) return;
+		const digest = JSON.stringify([model.receiverType, [...selectedIds], [...outlineCollapsed],
+			model.controls.map(c => [c.id, c.type, c.parent, c.parentSlot, slotsFor(c).length ? c.collection : undefined])]);
+		if (digest === outlineDigest) return;
+		outlineDigest = digest;
 		host.innerHTML = '';
-		const kidsOf = (key) => canvasControls().filter((c) => parentKey(c.parent, c.parentSlot) === key).reverse();
+		const children = new Map();
+		for (const c of canvasControls().reverse()) {
+			const key = parentKey(c.parent, c.parentSlot);
+			if (!children.has(key)) children.set(key, []);
+			children.get(key).push(c);
+		}
+		const kidsOf = key => children.get(key) || [];
 
 		const node = (label, opts, depth) => {
 			const row = document.createElement('div');
-			row.className = 'ol-node' + (opts.id !== undefined && selectedIds.has(opts.id) ? ' selected' : '') + (opts.slot ? ' ol-slot' : '');
+			row.tabIndex = 0;
+			row.setAttribute('role', 'button');
+			row.addEventListener('keydown', e => {
+				if (e.key !== 'Enter' && e.key !== ' ') return;
+				e.preventDefault();
+				e.stopPropagation();
+				if (opts.id !== undefined) bench.select(opts.id);
+				else if (opts.key !== undefined) toggleFold();
+			});
+			row.className = 'ol-node' + (opts.id !== undefined && (selectedIds.has(opts.id) || !opts.id && !selectedId) ? ' selected' : '') + (opts.slot ? ' ol-slot' : '');
 			row.style.paddingLeft = 4 + depth * 14 + 'px';
 			if (opts.id !== undefined) row.dataset.id = opts.id;
 			if (opts.key !== undefined) row.dataset.key = opts.key;
@@ -5646,15 +5838,15 @@
 			fold.className = 'ol-fold';
 			const foldKey = opts.key !== undefined ? opts.key : opts.id;
 			fold.textContent = opts.hasKids ? (outlineCollapsed.has(foldKey) ? '▸' : '▾') : '';
-			fold.addEventListener('mousedown', (e) => {
-				e.stopPropagation();
+			const toggleFold = () => {
 				if (outlineCollapsed.has(foldKey)) outlineCollapsed.delete(foldKey);
 				else outlineCollapsed.add(foldKey);
 				renderOutline();
-			});
+			};
+			fold.addEventListener('mousedown', e => { if (opts.hasKids) { e.stopPropagation(); toggleFold(); } });
 			const text = document.createElement('span');
 			text.className = 'ol-text';
-			text.textContent = label;
+			text.textContent = labelFor(label);
 			row.appendChild(fold);
 			row.appendChild(text);
 			if (opts.type) {
@@ -5678,7 +5870,7 @@
 				});
 				if (opts.id) {
 					const spec = findControl(opts.id);
-					row.addEventListener('contextmenu', (e) => showContextMenu(e, spec, null));
+					row.addEventListener('contextmenu', (e) => showContextMenu(e, findControl(opts.id), null));
 					row.draggable = !isComponent(spec);
 					row.addEventListener('dragstart', (e) => {
 						outlineDrag = opts.id;
@@ -5733,7 +5925,7 @@
 		if (tray.length) {
 			const t = document.createElement('div');
 			t.className = 'ol-heading';
-			t.textContent = 'Components';
+			t.textContent = labelFor('Components');
 			host.appendChild(t);
 			for (const c of tray) node(c.id, { id: c.id, type: c.type, hasKids: false }, 1);
 		}
@@ -5823,6 +6015,9 @@
 		toast.appendChild(msg);
 		toast.appendChild(close);
 		stack.appendChild(toast);
-		setTimeout(() => toast.remove(), 7000);
+		setTimeout(() => toast.remove(), 7000)?.unref?.();
 	}
+
+	mount();
+	post({ type: 'ready' });
 })();

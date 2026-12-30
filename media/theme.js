@@ -18,17 +18,76 @@
 	const $ = (id) => document.getElementById(id);
 	const post = (m) => vscode.postMessage(m);
 
+	const { tr, button, el } = GoFormsUI;
+	let canUndo = false, canRedo = false;
+	let parseError = '';
+	let byName = Object.create(null);
+	const labels = {
+		Name: ['Название', 'Помогает отличить эту тему от других.'],
+		Dark: ['Тёмная тема', 'Использовать тёмные цвета для всех полей, которые вы не настроили.'],
+		Background: ['Фон', 'Фон окна и панелей.'],
+		Foreground: ['Основной текст', 'Текст и значки.'],
+		Primary: ['Акцент', 'Рамка фокуса и основная кнопка.'],
+		InputBackground: ['Фон поля', 'Фон полей ввода и списков.'],
+		ButtonColor: ['Фон кнопки', 'Фон обычной кнопки.'],
+		Hover: ['При наведении', 'Фон элемента под указателем.'],
+		Border: ['Границы', 'Рамки полей и разделители.'],
+		Disabled: ['Недоступный элемент', 'Текст и фон недоступных элементов.'],
+		Placeholder: ['Подсказка', 'Подсказка в пустом поле ввода.'],
+		Selection: ['Выделение', 'Фон выделенного текста или строки.'],
+		ScrollBar: ['Полоса прокрутки', 'Цвет ползунка прокрутки.'],
+		TextSize: ['Размер шрифта', 'Основной размер текста.'],
+		Padding: ['Отступы', 'Расстояние от края элемента до содержимого.'],
+		InputBorderWidth: ['Толщина рамки', 'Толщина границ полей и кнопок.'],
+		InputRadius: ['Радиус углов', 'Скругление углов полей и кнопок.'],
+	};
+	const titleOf = f => tr(labels[f.name]?.[0] || f.name, f.name);
+
+	function toolbar() {
+		const host = $('theme-tools');
+		host.innerHTML = '';
+		el(host, 'strong', '', tr('Тема', 'Theme'));
+		button(host, 'theme-undo', 'undo', tr('Отменить', 'Undo') + ' (Ctrl+Z)', () => post({ type: 'undo' })).disabled = !canUndo;
+		button(host, 'theme-redo', 'redo', tr('Повторить', 'Redo') + ' (Ctrl+Y)', () => post({ type: 'redo' })).disabled = !canRedo;
+		button(host, 'theme-source', 'code', tr('Открыть файл темы', 'Open theme source'), () => post({ type: 'source' }), tr('Код', 'Code'));
+		const next = tr('en', 'ru');
+		button(host, 'theme-language', '', tr('Switch to English', 'Переключить на русский'),
+			() => post({ type: 'language', language: next }), next.toUpperCase());
+	}
+	window.addEventListener('keydown', e => {
+		if ((!e.ctrlKey && !e.metaKey) || e.altKey || e.target?.tagName === 'INPUT') return;
+		const key = e.code || 'Key' + String(e.key).toUpperCase();
+		if (key !== 'KeyZ' && key !== 'KeyY') return;
+		const redo = key === 'KeyY' || e.shiftKey;
+		e.preventDefault();
+		if (redo ? canRedo : canUndo) post({ type: redo ? 'redo' : 'undo' });
+	});
+	toolbar();
+
 	window.addEventListener('message', (e) => {
 		const msg = e.data;
 		switch (msg.type) {
+			case 'language':
+				document.documentElement.lang = msg.language;
+				toolbar();
+				if (parseError) renderParseError(parseError); else render();
+				break;
 			case 'model':
+				if (msg.language) document.documentElement.lang = msg.language;
+				canUndo = !!msg.canUndo;
+				canRedo = !!msg.canRedo;
+				parseError = '';
+				toolbar();
 				model = msg.model;
+				byName = Object.fromEntries(model.fields.map(f => [f.name, f]));
 				render();
 				break;
 			case 'error':
 				toast(msg.message, true);
+				if (model) render();
 				break;
 			case 'parseError':
+				parseError = msg.message;
 				renderParseError(msg.message);
 				break;
 		}
@@ -60,11 +119,7 @@
 
 	const METRIC_DEFAULTS = { TextSize: 14, Padding: 4, InputBorderWidth: 1, InputRadius: 5 };
 
-	const fieldsByName = () => {
-		const out = {};
-		for (const f of (model ? model.fields : [])) out[f.name] = f;
-		return out;
-	};
+	const fieldsByName = () => byName;
 
 	/** effective is what a field is worth at runtime: its own value when set,
 	 *  otherwise the default it falls through to. */
@@ -72,7 +127,7 @@
 		const f = fieldsByName()[name];
 		if (f && f.set && f.editable) {
 			if (f.kind === 'color') return f.color;
-			if (f.kind === 'number') return f.number;
+			if (f.kind === 'number') return f.number ?? 0;
 			if (f.kind === 'bool') return f.bool;
 			if (f.kind === 'text') return f.text;
 		}
@@ -97,10 +152,10 @@
 		const box = document.createElement('div');
 		box.className = 'parse-error';
 		const h = document.createElement('h2');
-		h.textContent = "This file isn't in a shape the theme editor can edit";
+		h.textContent = tr('Не удалось открыть тему', "This file isn't in a shape the theme editor can edit");
 		const p = document.createElement('p');
 		p.textContent =
-			'The theme editor expects one goforms.Theme{...} literal, usually returned from a Theme() function in <project>-styles.go. Details:';
+			tr('В файле *-styles.go должно быть одно значение goforms.Theme{...}. Обычно его возвращает функция Theme(). Откройте код и проверьте определение темы.', 'The theme editor expects one goforms.Theme{...} literal, usually returned from a Theme() function in <project>-styles.go. Details:');
 		const pre = document.createElement('pre');
 		pre.textContent = message;
 		box.appendChild(h);
@@ -123,9 +178,9 @@
 		const scrolled = panel.scrollTop;
 		panel.innerHTML = '';
 
-		const identity = groupEl('Theme');
-		const colours = groupEl('Colours');
-		const metrics = groupEl('Metrics');
+		const identity = groupEl(tr('Настройки темы', 'Theme'));
+		const colours = groupEl(tr('Цвета', 'Colours'));
+		const metrics = groupEl(tr('Размеры и отступы', 'Metrics'));
 
 		for (const f of model.fields) {
 			const target = f.kind === 'number' ? metrics : f.kind === 'color' ? colours : identity;
@@ -144,8 +199,9 @@
 
 		const label = document.createElement('label');
 		label.className = 'name';
-		label.textContent = f.name;
-		label.title = f.role;
+		label.textContent = titleOf(f);
+		label.title = tr(f.name + ' · ' + (labels[f.name]?.[1] || f.role), f.role);
+		label.htmlFor = 'theme-' + f.name;
 		row.appendChild(label);
 
 		if (!f.editable) {
@@ -155,12 +211,18 @@
 			const raw = document.createElement('code');
 			raw.className = 'raw';
 			raw.textContent = f.raw;
-			raw.title = 'Not a literal, so the editor leaves it alone. Edit it in the file.';
+			raw.title = tr('Значение вычисляется в коде. Измените его в файле темы.', 'Not a literal, so the editor leaves it alone. Edit it in the file.');
 			row.appendChild(raw);
 			return row;
 		}
 
-		row.appendChild(editorFor(f));
+		const editor = editorFor(f);
+		const first = editor.querySelector('input');
+		if (first) first.id = label.htmlFor;
+		for (const input of editor.querySelectorAll('input')) {
+			input.setAttribute('aria-label', titleOf(f) + (input.className === 'hex' ? ' HEX' : ''));
+		}
+		row.appendChild(editor);
 
 		// Every field can go back to its default, and that is a different
 		// state from any value it could hold.
@@ -168,14 +230,14 @@
 			const clear = document.createElement('button');
 			clear.className = 'clear';
 			clear.textContent = '×';
-			clear.title = `Unset ${f.name} - fall back to the default`;
+			clear.title = tr(`Вернуть значение по умолчанию для ${f.name}`, `Unset ${f.name} - fall back to the default`);
 			clear.addEventListener('click', () => apply({ op: 'unset', field: f.name }));
 			row.appendChild(clear);
 		} else {
 			const hint = document.createElement('span');
 			hint.className = 'default-hint';
-			hint.textContent = 'default';
-			hint.title = `${f.name} is not set, so Fyne's default is used.`;
+			hint.textContent = tr('Авто', 'default');
+			hint.title = tr(`Для ${f.name} выбран стандартный цвет или размер Fyne.`, `${f.name} is not set, so Fyne's default is used.`);
 			row.appendChild(hint);
 		}
 		return row;
@@ -205,7 +267,7 @@
 		swatch.type = 'color';
 		swatch.value = current.slice(0, 7);
 		swatch.addEventListener('change', () => {
-			apply({ op: 'set', field: f.name, color: swatch.value });
+			apply({ op: 'set', field: f.name, color: swatch.value + current.slice(7, 9) });
 		});
 		wrap.appendChild(swatch);
 
@@ -221,6 +283,7 @@
 				apply({ op: 'set', field: f.name, color: v.startsWith('#') ? v : '#' + v });
 			} else {
 				hex.value = current;
+				toast(tr('Введите цвет в формате #RRGGBB или #RRGGBBAA.', 'Use #RRGGBB or #RRGGBBAA.'), true);
 			}
 		};
 		hex.addEventListener('change', commit);
@@ -251,13 +314,13 @@
 		input.type = 'number';
 		input.min = '0';
 		input.step = '1';
-		input.value = String(f.set ? f.number : effective(f.name));
+		input.value = String(f.set ? (f.number ?? 0) : effective(f.name));
 		const commit = () => {
 			const v = Number(input.value);
-			if (Number.isFinite(v) && v >= 0) {
+			if (input.value.trim() && Number.isFinite(v) && v >= 0) {
 				apply({ op: 'set', field: f.name, number: v });
 			} else {
-				input.value = String(f.set ? f.number : effective(f.name));
+				input.value = String(f.set ? (f.number ?? 0) : effective(f.name));
 			}
 		};
 		input.addEventListener('change', commit);
@@ -273,12 +336,12 @@
 		wrap.className = 'value';
 		const input = document.createElement('input');
 		input.type = 'text';
-		input.value = f.set ? f.text : '';
-		input.placeholder = 'unnamed';
+		input.value = f.set ? (f.text ?? '') : '';
+		input.placeholder = tr('Без названия', 'unnamed');
 		const commit = () => {
 			if (input.value.trim()) {
 				apply({ op: 'set', field: f.name, text: input.value.trim() });
-			}
+			} else if (f.set) apply({ op: 'unset', field: f.name });
 		};
 		input.addEventListener('change', commit);
 		input.addEventListener('keydown', (e) => {
@@ -319,7 +382,7 @@
 		title.className = 'pv-title';
 		title.style.background = c('Primary');
 		title.style.padding = px('Padding');
-		title.textContent = (fieldsByName().Name && fieldsByName().Name.text) || 'Preview';
+		title.textContent = (fieldsByName().Name && fieldsByName().Name.text) || tr('Предпросмотр', 'Preview');
 		win.appendChild(title);
 
 		const body = document.createElement('div');
@@ -329,12 +392,12 @@
 
 		const heading = document.createElement('div');
 		heading.className = 'pv-heading';
-		heading.textContent = 'Body text on the background';
+		heading.textContent = tr('Обычный текст', 'Body text on the background');
 		body.appendChild(heading);
 
 		const muted = document.createElement('div');
 		muted.style.color = c('Disabled');
-		muted.textContent = 'Disabled text, for comparison';
+		muted.textContent = tr('Недоступный элемент', 'Disabled text, for comparison');
 		body.appendChild(muted);
 
 		const input = document.createElement('div');
@@ -346,7 +409,7 @@
 		input.style.padding = px('Padding');
 		const ph = document.createElement('span');
 		ph.style.color = c('Placeholder');
-		ph.textContent = 'Placeholder text';
+		ph.textContent = tr('Введите текст', 'Placeholder text');
 		input.appendChild(ph);
 		body.appendChild(input);
 
@@ -359,7 +422,7 @@
 		selected.style.padding = px('Padding');
 		const sel = document.createElement('span');
 		sel.style.background = c('Selection');
-		sel.textContent = 'selected text';
+		sel.textContent = tr('Выделенный текст', 'selected text');
 		selected.appendChild(sel);
 		body.appendChild(selected);
 
@@ -372,7 +435,7 @@
 		primary.style.background = c('Primary');
 		primary.style.borderRadius = px('InputRadius');
 		primary.style.padding = `${effective('Padding')}px ${Number(effective('Padding')) * 3}px`;
-		primary.textContent = 'Primary';
+		primary.textContent = tr('Сохранить', 'Primary');
 		buttons.appendChild(primary);
 
 		const plain = document.createElement('div');
@@ -381,7 +444,7 @@
 		plain.style.color = c('Foreground');
 		plain.style.borderRadius = px('InputRadius');
 		plain.style.padding = `${effective('Padding')}px ${Number(effective('Padding')) * 3}px`;
-		plain.textContent = 'Button';
+		plain.textContent = tr('Отмена', 'Button');
 		buttons.appendChild(plain);
 
 		const hovered = document.createElement('div');
@@ -390,7 +453,7 @@
 		hovered.style.color = c('Foreground');
 		hovered.style.borderRadius = px('InputRadius');
 		hovered.style.padding = `${effective('Padding')}px ${Number(effective('Padding')) * 3}px`;
-		hovered.textContent = 'Hovered';
+		hovered.textContent = tr('При наведении', 'Hovered');
 		buttons.appendChild(hovered);
 
 		body.appendChild(buttons);
@@ -413,7 +476,7 @@
 		const note = document.createElement('p');
 		note.className = 'pv-note';
 		note.textContent =
-			'Colours left unset are drawn as the default they fall back to, so this shows what the theme will look like, not only what it sets.';
+			tr('«Авто» означает, что Fyne выберет значение для светлой или тёмной темы. Точный вид зависит от системы.', 'Colours left unset are drawn as the default they fall back to, so this shows what the theme will look like, not only what it sets.');
 		host.appendChild(note);
 	}
 
@@ -427,6 +490,6 @@
 		el.className = 'toast' + (isError ? ' error' : '');
 		el.textContent = text;
 		stack.appendChild(el);
-		setTimeout(() => el.remove(), 6000);
+		setTimeout(() => el.remove(), 5000)?.unref?.();
 	}
 })();

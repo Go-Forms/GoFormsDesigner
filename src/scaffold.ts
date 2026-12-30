@@ -9,13 +9,13 @@ import * as fs from 'fs/promises';
 import * as fsSync from 'fs';
 import * as path from 'path';
 import * as vscode from 'vscode';
+import { tr, language } from './i18n';
+import { localizeTemplate } from './templateText';
 
 /** Tokens substituted into template files at copy time.
  *
  * REPLACE_BLOCK is the whole `replace ... => ...` line including its
- * surrounding blank line, or empty. It is a block rather than just a path
- * because the common project has no replace directive at all, and a template
- * cannot omit a line it has already written. */
+ * surrounding blank line, or empty when using the published module. */
 export interface TemplateTokens {
 	MODULE: string;
 	/** Reverse-DNS application id, for FyneApp.toml and the Android package. */
@@ -40,25 +40,33 @@ function substitute(content: string, tokens: TemplateTokens): string {
 /** One entry of the Create New Project picker. `template` names a folder
  * under templates/; templates/common is copied under every one of them. */
 export interface ProjectTemplate extends vscode.QuickPickItem {
-	template: 'empty' | 'example' | 'android' | 'web';
+	template: 'empty' | 'example' | 'participants' | 'android' | 'web';
 }
 
-export const projectTemplates: ProjectTemplate[] = [
-	{ label: 'Empty project', description: 'Minimal GoForms app with a single blank form', template: 'empty' },
-	{ label: 'Example project', description: 'Sample forms + most of the control catalog wired up', template: 'example' },
-	{
-		label: 'Android app',
-		description: 'A phone-sized main form, FyneApp.toml and the Android build task ready',
-		detail: 'Builds with GoForms: Build for Android (needs the fyne CLI and the NDK - the setup guide is bundled).',
-		template: 'android',
-	},
-	{
-		label: 'Web app (WebAssembly)',
-		description: 'A main form that fills the browser tab, with the loader page in wasm/',
-		detail: 'Builds with GoForms: Build for WebAssembly; only Go is needed.',
-		template: 'web',
-	},
-];
+export function projectTemplates(): ProjectTemplate[] {
+	return [
+		{ label: tr('Пустая форма', 'Empty project'), description: tr('Чистый проект с одной формой', 'Minimal GoForms app with a single blank form'), template: 'empty' },
+		{ label: tr('Готовый пример', 'Example project'), description: tr('Две формы, таймер, список и обработчики', 'Sample forms + most of the control catalog wired up'), template: 'example' },
+		{
+			label: tr('Участники соревнования', 'Contest participants'),
+			description: tr('Таблица, фильтр, карточка записи и файлы CSV', 'Grid, search, entry form and CSV import/export'),
+			detail: tr('Готовое приложение с проверкой данных, сортировкой и обработкой Enter и Esc.', 'A complete app with validation, sorting and Enter/Escape handling.'),
+			template: 'participants',
+		},
+		{
+			label: tr('Приложение Android', 'Android app'),
+			description: tr('Форма для телефона и список дел', 'A phone-sized main form, FyneApp.toml and the Android build task ready'),
+			detail: tr('Для сборки нужны утилита fyne и Android NDK. Инструкция входит в расширение.', 'Builds with GoForms: Build for Android (needs the fyne CLI and the NDK - the setup guide is bundled).'),
+			template: 'android',
+		},
+		{
+			label: tr('Приложение для браузера', 'Web app (WebAssembly)'),
+			description: tr('Список дел и страница загрузки WebAssembly', 'A main form that fills the browser tab, with the loader page in wasm/'),
+			detail: tr('Для сборки WebAssembly нужен только Go.', 'Builds with GoForms: Build for WebAssembly; only Go is needed.'),
+			template: 'web',
+		},
+	];
+}
 
 /** Template files that are copied byte for byte rather than substituted. */
 const binaryExtensions = new Set(['.png', '.ico', '.jpg', '.jpeg', '.gif', '.woff', '.woff2', '.ttf']);
@@ -78,56 +86,58 @@ export interface ThemeChoice {
 	body?: string;
 }
 
-export const themeChoices: ThemeChoice[] = [
-	{
-		label: 'Default look',
-		description: 'no styles file',
-		detail: "Fyne's own theme, which follows the operating system's light/dark setting.",
-		styles: false,
-	},
-	{
-		label: 'Light',
-		description: '<project>-styles.go, editable',
-		detail: 'A plain light scheme to start from.',
-		styles: true,
-		body: [
-			'\t\tName:            "Light",',
-			'\t\tBackground:      goforms.RGB(0xF5, 0xF5, 0xF7),',
-			'\t\tForeground:      goforms.RGB(0x1A, 0x1A, 0x1E),',
-			'\t\tPrimary:         goforms.RGB(0x2E, 0x7D, 0xE0),',
-			'\t\tInputBackground: goforms.RGB(0xFF, 0xFF, 0xFF),',
-			'\t\tButtonColor:     goforms.RGB(0xE4, 0xE6, 0xEB),',
-			'\t\tBorder:          goforms.RGB(0xC2, 0xC6, 0xCE),',
-			'\t\tPlaceholder:     goforms.RGB(0x8A, 0x8F, 0x98),',
-			'',
-		].join('\n'),
-	},
-	{
-		label: 'Dark',
-		description: '<project>-styles.go, editable',
-		detail: 'A plain dark scheme to start from.',
-		styles: true,
-		body: [
-			'\t\tName:            "Dark",',
-			'\t\tDark:            true,',
-			'\t\tBackground:      goforms.RGB(0x1E, 0x1F, 0x22),',
-			'\t\tForeground:      goforms.RGB(0xE6, 0xE7, 0xEA),',
-			'\t\tPrimary:         goforms.RGB(0x4C, 0x97, 0xFF),',
-			'\t\tInputBackground: goforms.RGB(0x2A, 0x2C, 0x31),',
-			'\t\tButtonColor:     goforms.RGB(0x34, 0x37, 0x3D),',
-			'\t\tBorder:          goforms.RGB(0x4A, 0x4E, 0x56),',
-			'\t\tPlaceholder:     goforms.RGB(0x8A, 0x8F, 0x98),',
-			'',
-		].join('\n'),
-	},
-	{
-		label: 'Empty theme',
-		description: '<project>-styles.go, nothing set',
-		detail: 'A styles file with no fields, so every choice is yours and the editor starts blank.',
-		styles: true,
-		body: '',
-	},
-];
+export function themeChoices(): ThemeChoice[] {
+	return [
+		{
+			label: tr('Системная тема', 'Default look'),
+			description: tr('без файла стилей', 'no styles file'),
+			detail: tr('Следует настройкам оформления операционной системы.', "Fyne's own theme, which follows the operating system's light/dark setting."),
+			styles: false,
+		},
+		{
+			label: tr('Светлая', 'Light'),
+			description: tr('редактируется в <project>-styles.go', '<project>-styles.go, editable'),
+			detail: tr('Светлое оформление для начала работы.', 'A plain light scheme to start from.'),
+			styles: true,
+			body: [
+				'\t\tName:            "Light",',
+				'\t\tBackground:      goforms.RGB(0xF5, 0xF5, 0xF7),',
+				'\t\tForeground:      goforms.RGB(0x1A, 0x1A, 0x1E),',
+				'\t\tPrimary:         goforms.RGB(0x2E, 0x7D, 0xE0),',
+				'\t\tInputBackground: goforms.RGB(0xFF, 0xFF, 0xFF),',
+				'\t\tButtonColor:     goforms.RGB(0xE4, 0xE6, 0xEB),',
+				'\t\tBorder:          goforms.RGB(0xC2, 0xC6, 0xCE),',
+				'\t\tPlaceholder:     goforms.RGB(0x8A, 0x8F, 0x98),',
+				'',
+			].join('\n'),
+		},
+		{
+			label: tr('Тёмная', 'Dark'),
+			description: tr('редактируется в <project>-styles.go', '<project>-styles.go, editable'),
+			detail: tr('Тёмное оформление для начала работы.', 'A plain dark scheme to start from.'),
+			styles: true,
+			body: [
+				'\t\tName:            "Dark",',
+				'\t\tDark:            true,',
+				'\t\tBackground:      goforms.RGB(0x1E, 0x1F, 0x22),',
+				'\t\tForeground:      goforms.RGB(0xE6, 0xE7, 0xEA),',
+				'\t\tPrimary:         goforms.RGB(0x4C, 0x97, 0xFF),',
+				'\t\tInputBackground: goforms.RGB(0x2A, 0x2C, 0x31),',
+				'\t\tButtonColor:     goforms.RGB(0x34, 0x37, 0x3D),',
+				'\t\tBorder:          goforms.RGB(0x4A, 0x4E, 0x56),',
+				'\t\tPlaceholder:     goforms.RGB(0x8A, 0x8F, 0x98),',
+				'',
+			].join('\n'),
+		},
+		{
+			label: tr('Своя тема', 'Empty theme'),
+			description: tr('пустой файл <project>-styles.go', '<project>-styles.go, nothing set'),
+			detail: tr('Выберите цвета в редакторе темы.', 'A styles file with no fields, so every choice is yours and the editor starts blank.'),
+			styles: true,
+			body: '',
+		},
+	];
+}
 
 /** tokensFor turns a theme choice into the two substitutions the templates
  * need. A project with no styles file gets no call in main() rather than a
@@ -157,14 +167,24 @@ export async function copyTemplateFile(
 ): Promise<void> {
 	const content = await fs.readFile(srcPath, 'utf8');
 	await fs.mkdir(path.dirname(destPath), { recursive: true });
-	await fs.writeFile(destPath, substitute(content, tokens as TemplateTokens), 'utf8');
+	await fs.writeFile(destPath, substitute(localizeTemplate(path.basename(srcPath), content), tokens as TemplateTokens), { encoding: 'utf8', flag: 'wx' });
 }
 
 export async function copyTemplateDir(srcDir: string, destDir: string, tokens: TemplateTokens): Promise<void> {
 	await fs.mkdir(destDir, { recursive: true });
 	const entries = await fs.readdir(srcDir, { withFileTypes: true });
+	// Keep just the selected language in newly created projects. For
+	// multi-line text and datasets an alternate source is easier to audit
+	// than translating arbitrary strings in user data.
+	const localized = new Map<string, string>();
+	if (language() === 'ru') {
+		for (const { name } of entries) {
+			if (/\.ru\.(md|csv)$/.test(name)) localized.set(name.replace(/\.ru\./, '.'), name);
+		}
+	}
 	for (const entry of entries) {
-		const srcPath = path.join(srcDir, entry.name);
+		if (/\.ru\.(md|csv)$/.test(entry.name)) continue;
+		const srcPath = path.join(srcDir, localized.get(entry.name) || entry.name);
 		const destPath = path.join(destDir, substitute(entry.name, tokens));
 		if (entry.isDirectory()) {
 			await copyTemplateDir(srcPath, destPath, tokens);
@@ -172,42 +192,106 @@ export async function copyTemplateDir(srcDir: string, destDir: string, tokens: T
 			await fs.copyFile(srcPath, destPath);
 		} else {
 			const content = await fs.readFile(srcPath, 'utf8');
-			await fs.writeFile(destPath, substitute(content, tokens), 'utf8');
+			await fs.writeFile(destPath, substitute(localizeTemplate(entry.name, content), tokens), { encoding: 'utf8', flag: 'wx' });
 		}
 	}
 }
 
-/** Validates a string as a reasonable Go module name AND folder name:
- * lowercase letters/digits/hyphen/underscore, starting with a letter. */
-export function validateModuleName(name: string): string | undefined {
-	if (!name || !name.trim()) {
-		return 'Project name cannot be empty.';
-	}
-	if (!/^[a-z][a-z0-9_-]*$/.test(name)) {
-		return 'Use lowercase letters, digits, hyphen or underscore, starting with a letter (e.g. "myapp", "invoice-tool").';
-	}
-	return undefined;
+export interface NewProject {
+	template: ProjectTemplate['template'];
+	name: string;
+	parent: string;
+	theme: ThemeChoice;
+	framework?: string;
 }
 
-/** Validates a string as a Go exported identifier suitable for a form name
- * (used as both the struct/type name and the new folder name). PascalCase
- * is recommended (via the input box's placeholder) but not enforced. */
-export function validateGoIdentifier(name: string): string | undefined {
-	if (!name || !name.trim()) {
-		return 'Form name cannot be empty.';
-	}
-	if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) {
-		return 'Use a valid Go identifier: letters, digits or underscore, not starting with a digit (e.g. "SettingsForm").';
-	}
-	return undefined;
-}
+export const GOFORMS_MODULE = 'github.com/Go-Forms/GoForms';
 
-/** Returns true if `dir/go.mod` exists and declares `module goforms`. */
-async function isGoFormsCheckout(dir: string): Promise<boolean> {
+/** Both the quick path and the advanced wizard publish a complete tree.
+ * An interrupted copy is kept out of the user's chosen destination. */
+export async function scaffoldProject(templateRoot: string, options: NewProject): Promise<string> {
+	const { template, name, parent, theme, framework } = options;
+	const error = validateModuleName(name);
+	if (error) throw new Error(error);
+	if (framework && (template === 'participants' || template === 'example') &&
+		!pathExists(path.join(framework, 'form_keys.go'))) {
+		throw new Error(tr(
+			'Для этого шаблона нужна версия GoForms с поддержкой кнопок Enter и Esc. Обновите локальную библиотеку до v0.5.0 или выберите опубликованную версию.',
+			'This template uses Enter and Escape buttons. Update your local GoForms checkout to v0.5.0 or choose the published module.'
+		));
+	}
+	const dest = path.resolve(parent, name);
+	if (pathExists(dest)) throw new Error(tr(`Папка ${dest} уже существует.`, `Folder ${dest} already exists.`));
+	const tokens: TemplateTokens = {
+		MODULE: name, APP_NAME: name, APP_ID: 'com.example.' + name.replace(/-/g, '_').toLowerCase(),
+		REPLACE_BLOCK: framework ? `\nreplace ${GOFORMS_MODULE} => ${computeReplacePath(dest, framework)}\n` : '',
+		...themeTokens(theme),
+	};
+	const stage = await fs.mkdtemp(path.join(parent, '.goforms-'));
 	try {
-		const modPath = path.join(dir, 'go.mod');
-		const content = await fs.readFile(modPath, 'utf8');
-		return /^module\s+goforms\s*$/m.test(content);
+		await copyTemplateDir(path.join(templateRoot, 'common'), stage, tokens);
+		await copyTemplateDir(path.join(templateRoot, template), stage, tokens);
+		if (theme.styles) await copyTemplateDir(path.join(templateRoot, 'styles'), stage, tokens);
+		if (framework) {
+			// A checkout may need different versions of Fyne and its transitive
+			// dependencies. Seed those from the actual library for offline builds.
+			const mod = await fs.readFile(path.join(framework, 'go.mod'), 'utf8');
+			const requires = mod.match(/^require[ \t]+(?:\([\s\S]*?^\)|[^\r\n]+)/gm);
+			if (requires) {
+				const base = await fs.readFile(path.join(stage, 'go.mod'), 'utf8');
+				const browser = /^replace github\.com\/fyne-io\/glfw-js[^\r\n]+/m.exec(base)?.[0];
+				const lines = [`module ${name}`, /^go [^\r\n]+/m.exec(mod)?.[0] ?? 'go 1.23.0',
+					`require ${GOFORMS_MODULE} v0.0.0`, tokens.REPLACE_BLOCK.trim(), ...requires];
+				if (browser) lines.push(browser);
+				await fs.writeFile(path.join(stage, 'go.mod'), lines.join('\n\n') + '\n', 'utf8');
+				const localSum = path.join(framework, 'go.sum');
+				if (pathExists(localSum)) {
+					const sumFile = path.join(stage, 'go.sum');
+					const sums = (await fs.readFile(localSum, 'utf8')).split(/\r?\n/);
+					const browserSums = (await fs.readFile(sumFile, 'utf8')).split(/\r?\n/).filter(s => s.startsWith('github.com/Go-Forms/glfw-js '));
+					const unique = new Set([...sums, ...browserSums].filter(Boolean));
+					await fs.writeFile(sumFile, [...unique].sort().join('\n') + '\n', 'utf8');
+				}
+			}
+		}
+		if (pathExists(dest)) throw new Error(tr(`Папка ${dest} уже существует.`, `Folder ${dest} already exists.`));
+		await fs.rename(stage, dest);
+		return dest;
+	} catch (err) {
+		await fs.rm(stage, { recursive: true, force: true, maxRetries: 3 });
+		throw err;
+	}
+}
+
+function reserved(name: string): boolean {
+	return /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i.test(name);
+}
+
+export function validateModuleName(name: string): string | undefined {
+	if (!/^[A-Za-z][A-Za-z0-9_-]*$/.test(name)) {
+		return tr('Начните с латинской буквы. Допустимы цифры, дефис и знак _. Пример — MyApp.',
+			'Start with a letter. Use English letters, digits, hyphens and underscores, for example MyApp.');
+	}
+	if (reserved(name)) return tr('Это имя зарезервировано в Windows.', 'This name is reserved on Windows.');
+	return undefined;
+}
+
+export function validateGoIdentifier(name: string): string | undefined {
+	if (!/^[A-Za-z][A-Za-z0-9_]*$/.test(name)) {
+		return tr('Начните с латинской буквы. Допустимы цифры и знак _. Пример — SettingsForm.',
+			'Use letters, digits and underscores. Start with a letter, for example SettingsForm.');
+	}
+	if (reserved(name)) return tr('Это имя зарезервировано в Windows.', 'This name is reserved on Windows.');
+	if (/^(break|case|chan|const|continue|default|defer|else|fallthrough|for|func|go|goto|if|import|interface|map|package|range|return|select|struct|switch|type|var|main)$/i.test(name)) {
+		return tr('Выберите другое имя. В нижнем регистре оно не подходит для пакета Go.', 'Choose a name that also works as a lowercase Go package.');
+	}
+	return undefined;
+}
+
+export async function isGoFormsCheckout(dir: string): Promise<boolean> {
+	try {
+		const content = await fs.readFile(path.join(dir, 'go.mod'), 'utf8');
+		return /^module[ \t]+"?(?:github\.com\/Go-Forms\/GoForms|goforms)"?[ \t]*(?:\/\/[^\n]*)?\r?$/m.test(content);
 	} catch {
 		return false;
 	}
@@ -250,12 +334,16 @@ export async function resolveFrameworkPath(parentFolder: string): Promise<string
 		canSelectFolders: true,
 		canSelectFiles: false,
 		canSelectMany: false,
-		title: 'Select your GoForms framework folder (containing go.mod)',
+		title: tr('Выберите папку GoForms с файлом go.mod', 'Select your GoForms framework folder (containing go.mod)'),
 	});
 	if (!picked || picked.length === 0) {
 		return undefined;
 	}
 	const chosen = picked[0].fsPath;
+	if (!await isGoFormsCheckout(chosen)) {
+		void vscode.window.showErrorMessage(tr('В выбранной папке нет модуля GoForms. Проверьте go.mod.', 'This folder does not contain a GoForms module. Check go.mod.'));
+		return;
+	}
 	await config.update('frameworkPath', chosen, vscode.ConfigurationTarget.Global);
 	return chosen;
 }
@@ -265,12 +353,11 @@ export async function resolveFrameworkPath(parentFolder: string): Promise<string
  * slashes, even on Windows) from the new project's go.mod location (the
  * project root) to the framework checkout. */
 export function computeReplacePath(projectRoot: string, frameworkPath: string): string {
-	let rel = path.relative(projectRoot, frameworkPath);
-	rel = rel.split(path.sep).join('/');
-	if (!rel.startsWith('.')) {
-		rel = './' + rel;
-	}
-	return rel;
+	const api = /^[A-Za-z]:[\\/]/.test(projectRoot) ? path.win32 : path;
+	let rel = api.relative(projectRoot, frameworkPath) || '.';
+	if (!api.isAbsolute(rel) && !/^\.\.?(?:[\\/]|$)/.test(rel)) rel = './' + rel;
+	rel = rel.split(api.sep).join('/');
+	return /[\s"`]/.test(rel) ? JSON.stringify(rel) : rel;
 }
 
 export function pathExists(p: string): boolean {

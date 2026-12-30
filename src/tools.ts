@@ -11,6 +11,7 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import * as vscode from 'vscode';
+import { tr } from './i18n';
 import { findGo } from './goTool';
 
 /** Where a program was found, or everywhere it was looked for. */
@@ -53,7 +54,7 @@ function isDir(p: string): boolean {
  * "this is a working program" rather than "a file with that name exists". */
 function runsOk(bin: string, args: string[]): boolean {
 	try {
-		cp.execFileSync(bin, args, { stdio: 'ignore', timeout: 15000 });
+		cp.execFileSync(bin, args, { stdio: 'ignore', windowsHide: true, timeout: 5000 });
 		return true;
 	} catch {
 		return false;
@@ -64,7 +65,7 @@ function runsOk(bin: string, args: string[]): boolean {
 export function goPathBin(): string | undefined {
 	try {
 		const { go } = findGo();
-		const out = cp.execFileSync(go, ['env', 'GOPATH'], { encoding: 'utf8', timeout: 15000 }).trim();
+		const out = cp.execFileSync(go, ['env', 'GOPATH'], { encoding: 'utf8', windowsHide: true, timeout: 5000 }).trim();
 		// GOPATH may list several directories; go install uses the first.
 		const first = out.split(path.delimiter)[0];
 		return first ? path.join(first, 'bin') : undefined;
@@ -77,7 +78,7 @@ export function goPathBin(): string | undefined {
 export function goRoot(): string | undefined {
 	try {
 		const { go } = findGo();
-		return cp.execFileSync(go, ['env', 'GOROOT'], { encoding: 'utf8', timeout: 15000 }).trim() || undefined;
+		return cp.execFileSync(go, ['env', 'GOROOT'], { encoding: 'utf8', windowsHide: true, timeout: 5000 }).trim() || undefined;
 	} catch {
 		return undefined;
 	}
@@ -89,7 +90,7 @@ export function findWasmExec(): Found {
 	const searched: string[] = [];
 	const root = goRoot();
 	if (!root) {
-		throw new Error('Could not run `go env GOROOT` to locate wasm_exec.js.');
+		throw new Error(tr('Не удалось выполнить go env GOROOT для поиска wasm_exec.js.', 'Could not run `go env GOROOT` to locate wasm_exec.js.'));
 	}
 	for (const rel of ['lib/wasm/wasm_exec.js', 'misc/wasm/wasm_exec.js']) {
 		const candidate = path.join(root, ...rel.split('/'));
@@ -99,8 +100,8 @@ export function findWasmExec(): Found {
 		}
 	}
 	throw new Error(
-		`wasm_exec.js was not found in the Go installation (looked in ${searched.join(', ')}). ` +
-		'It ships with every Go release; a distribution package that strips it needs the official tarball instead.'
+		tr(`В установке Go нет файла wasm_exec.js. Проверены пути ${searched.join(', ')}. `, `wasm_exec.js was not found in the Go installation (looked in ${searched.join(', ')}). `) +
+		tr('Установите полную версию Go с go.dev.', 'It ships with every Go release; a distribution package that strips it needs the official tarball instead.')
 	);
 }
 
@@ -117,7 +118,7 @@ export function findFyne(): Found {
 
 	const configured = vscode.workspace.getConfiguration('goforms').get<string>('fynePath')?.trim();
 	if (configured) {
-		searched.push(`the goforms.fynePath setting (${configured})`);
+		searched.push(tr(`настройка goforms.fynePath (${configured})`, `the goforms.fynePath setting (${configured})`));
 		if (isFile(configured) && runsOk(configured, ['version'])) {
 			return { path: configured, searched };
 		}
@@ -143,8 +144,8 @@ export function findFyne(): Found {
 	throw new ToolNotFoundError(
 		'fyne',
 		searched,
-		'The fyne command-line tool is needed to package an Android app, and was not found.\n\n' +
-		'Looked in: ' + searched.join(', ') + '.'
+		tr('Для сборки APK нужна утилита fyne. Редактор не смог её найти.\n\n', 'The fyne command-line tool is needed to package an Android app, and was not found.\n\n') +
+		tr('Проверены пути — ', 'Looked in: ') + searched.join(', ') + '.'
 	);
 }
 
@@ -278,7 +279,7 @@ export function findNdk(): Found {
 
 	const configured = vscode.workspace.getConfiguration('goforms').get<string>('androidNdkPath')?.trim();
 	if (configured) {
-		searched.push(`the goforms.androidNdkPath setting (${configured})`);
+		searched.push(tr(`настройка goforms.androidNdkPath (${configured})`, `the goforms.androidNdkPath setting (${configured})`));
 		if (looksLikeNdk(configured)) {
 			return { path: configured, searched };
 		}
@@ -300,8 +301,8 @@ export function findNdk(): Found {
 	throw new ToolNotFoundError(
 		'ndk',
 		searched,
-		'The Android NDK is needed to build an Android app, and was not found.\n\n' +
-		'Looked in: ' + searched.join(', ') + '.'
+		tr('Для сборки приложения нужен Android NDK. Редактор не смог его найти.\n\n', 'The Android NDK is needed to build an Android app, and was not found.\n\n') +
+		tr('Проверены пути — ', 'Looked in: ') + searched.join(', ') + '.'
 	);
 }
 
@@ -329,8 +330,8 @@ export function findAdb(): Found {
 	throw new ToolNotFoundError(
 		'adb',
 		searched,
-		'adb (Android platform-tools) was not found, so the APK cannot be installed from here.\n\n' +
-		'Looked in: ' + searched.join(', ') + '.'
+		tr('Для установки APK нужна утилита adb из Android Platform Tools. Редактор не смог её найти.\n\n', 'adb (Android platform-tools) was not found, so the APK cannot be installed from here.\n\n') +
+		tr('Проверены пути — ', 'Looked in: ') + searched.join(', ') + '.'
 	);
 }
 
@@ -342,9 +343,9 @@ export function describeTools(): string[] {
 			const { path: p } = find();
 			lines.push(`${label}: ${p}`);
 		} catch (err) {
-			lines.push(`${label}: NOT FOUND`);
+			lines.push(tr(`${label} — не найдено`, `${label}: NOT FOUND`));
 			if (err instanceof ToolNotFoundError) {
-				lines.push(`  searched: ${err.searched.join(', ')}`);
+				lines.push(tr(`  Проверены пути — ${err.searched.join(', ')}`, `  searched: ${err.searched.join(', ')}`));
 			} else {
 				lines.push(`  ${err instanceof Error ? err.message : String(err)}`);
 			}

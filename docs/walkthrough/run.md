@@ -1,19 +1,8 @@
-### Three targets, one command
+### Первый запуск / First run
 
-The **GoForms** entry in the status bar builds and runs the project. It asks
-where:
+Нажмите кнопку в работающем окне. В поле появится приветствие. Чтобы завершить работу, закройте окно приложения или нажмите **Ctrl+C** в терминале GoForms.
 
-| Target      | What happens                                                    | Needs           |
-|-------------|-----------------------------------------------------------------|-----------------|
-| Desktop     | `go run .`                                                       | Go              |
-| Browser     | a `js/wasm` build, served on `127.0.0.1` and opened              | Go              |
-| Android     | `fyne package -os android`, then `adb install -r`                | fyne CLI, NDK   |
+Click the button in the running app to see the greeting. Close the app or press **Ctrl+C** in the GoForms terminal to stop it.
 
-Each one is a sequence of ordinary commands shown in a terminal panel, so a
-failure is the compiler's own message with a clickable `file:line`, and
-nothing happens that you could not do by hand.
-
-Only the Android target needs anything downloaded. `GoForms: Check Setup`
-reports what was found and where it looked; `GoForms: Open Setup Guide` walks
-through installing the rest, and the guides are bundled, so they work with no
-connection.
+- **Компьютер / Desktop** — Go, C, [Fyne](https://go-forms.github.io/GoForms/ru/reference.html).
+- **Браузер / Browser** — Go, [WebAssembly](https://go-forms.github.io/GoForms/reference.html).

@@ -7,6 +7,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import * as vscode from 'vscode';
+import { tr } from './i18n';
 import { findGoModUp } from './build';
 import { GoFormsTool } from './goTool';
 
@@ -56,26 +57,29 @@ function targetDesigner(uri?: vscode.Uri): string | undefined {
 async function setStartupForm(context: vscode.ExtensionContext, uri?: vscode.Uri): Promise<void> {
 	const designer = targetDesigner(uri);
 	if (!designer) {
-		vscode.window.showErrorMessage('GoForms: open a form (a *-designer.go file) to make it the startup form.');
+		vscode.window.showErrorMessage(tr('Откройте форму (*-designer.go), с которой нужно запускать приложение.', 'GoForms: open a form (a *-designer.go file) to make it the startup form.'));
 		return;
 	}
 	const root = findGoModUp(designer);
 	const main = root && findMainFile(root);
 	if (!main) {
-		vscode.window.showErrorMessage(`GoForms: no main.go calling goforms.Run was found${root ? ' in ' + root : ''}.`);
+		vscode.window.showErrorMessage(tr(`В проекте ${root ?? ''} нет файла main.go с вызовом goforms.Run.`, `GoForms: no main.go calling goforms.Run was found${root ? ' in ' + root : ''}.`));
 		return;
 	}
 	// The tool writes main.go on disk; an editor holding unsaved changes to
 	// it would otherwise put them back over the rewrite on its next save.
 	const open = vscode.workspace.textDocuments.find((d) => d.uri.fsPath === main);
-	if (open?.isDirty) await open.save();
+	if (open?.isDirty && !await open.save()) {
+		void vscode.window.showErrorMessage(tr('Сохраните изменения в файле запуска и повторите попытку.', 'Save the startup file and try again.'));
+		return;
+	}
 	try {
 		const result = await new GoFormsTool(context).setStartup(main, designer);
 		const form = path.basename(designer, '-designer.go');
 		vscode.window.showInformationMessage(
 			result.changed
-				? `GoForms: ${path.basename(main)} now starts ${form}.`
-				: `GoForms: ${form} is already the startup form.`
+				? tr(`При запуске ${path.basename(main)} откроется форма ${form}.`, `GoForms: ${path.basename(main)} now starts ${form}.`)
+				: tr(`При запуске уже открывается форма ${form}.`, `GoForms: ${form} is already the startup form.`)
 		);
 	} catch (err) {
 		vscode.window.showErrorMessage(`GoForms: ${err instanceof Error ? err.message : String(err)}`);

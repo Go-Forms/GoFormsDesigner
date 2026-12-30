@@ -31,7 +31,7 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
           cache: npm
 
       - run: npm ci
@@ -107,13 +107,27 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
           cache: npm
 
       - run: npm ci
 
-      - name: Build the .vsix
-        run: npx vsce package --out goforms-designer.vsix
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: tool/go.mod
+          cache-dependency-path: templates/common/go.sum
+
+      - name: Compile the starter projects with read-only dependencies
+        run: |
+          npm run check:docs
+          node scripts/release-notes.cjs > "$RUNNER_TEMP/goforms-notes.md"
+          npm run test:templates
+
+      - name: Build and verify the .vsix
+        run: |
+          export SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)
+          npm run package -- --out goforms-designer.vsix
+          npm run check:package -- goforms-designer.vsix
 
       # Every green build leaves an installable extension attached to it, so a
       # change can be tried in a real editor without waiting for a release.

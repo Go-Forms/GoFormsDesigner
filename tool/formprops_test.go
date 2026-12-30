@@ -106,13 +106,13 @@ func TestFormEventRewiresInPlace(t *testing.T) {
 // be read back as the other.
 func TestFormEventsAreNotControlEvents(t *testing.T) {
 	path := writeFixture(t, slotFixture)
-	model, _ := mustApply(t, path, Op{Op: "setEvent", Event: "Click", Handler: "MainForm_Click"})
+	model, _ := mustApply(t, path, Op{Op: "setEvent", Event: "KeyDown", Handler: "MainForm_KeyDown"})
 
-	if got := model.FormEvents["Click"]; got != "MainForm_Click" {
-		t.Errorf("the form's Click read back as %q", got)
+	if got := model.FormEvents["KeyDown"]; got != "MainForm_KeyDown" {
+		t.Errorf("the form's KeyDown read back as %q", got)
 	}
-	if btn := controlByID(model, "btnLeft"); btn != nil && btn.Events["Click"] == "MainForm_Click" {
-		t.Error("the form's Click landed on a control")
+	if btn := controlByID(model, "btnLeft"); btn != nil && btn.Events["KeyDown"] == "MainForm_KeyDown" {
+		t.Error("the form's KeyDown landed on a control")
 	}
 }
 

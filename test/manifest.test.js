@@ -213,3 +213,13 @@ test('activation covers the windows the welcome view asks about', () => {
 		'a folder holding a go.mod must activate the extension'
 	);
 });
+
+test('command categories supply the GoForms prefix exactly once', () => {
+	for (const file of ['package.nls.json', 'package.nls.ru.json']) {
+		const labels = JSON.parse(fs.readFileSync(path.join(root, file), 'utf8'));
+		for (const cmd of contributes.commands) {
+			assert.equal(cmd.category, 'GoForms');
+			assert.doesNotMatch(labels[cmd.title.slice(1, -1)], /^GoForms:/i);
+		}
+	}
+});

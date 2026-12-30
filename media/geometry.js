@@ -112,30 +112,41 @@
 		return { rect, guides };
 	}
 
-	/**
-	 * snapResize snaps the edges being dragged ('e' and/or 's', the handles
-	 * a control has) to the neighbours' and the container's.
-	 */
-	function snapResize(rect, edges, others, container, threshold) {
+	/** Snap only the edges the user is dragging. Preserve the opposite edge. */
+	function snapResize(rect, edges, others, container, threshold, minimum = 1) {
 		const t = threshold === undefined ? SNAP : threshold;
-		const r = { x: rect.x, y: rect.y, w: rect.w, h: rect.h };
+		const r = { ...rect };
 		const guides = [];
 		if (t <= 0) return { rect: r, guides };
-		if (edges.includes('e')) {
-			const s = bestSnap('x', r, others, container, t, ['end']);
-			if (s) {
-				r.w = Math.max(1, r.w + s.delta);
-				guides.push(guide('x', s, r, container));
-			}
-		}
-		if (edges.includes('s')) {
-			const s = bestSnap('y', r, others, container, t, ['end']);
-			if (s) {
-				r.h = Math.max(1, r.h + s.delta);
-				guides.push(guide('y', s, r, container));
-			}
-		}
+		const snap = (axis, leading, trailing, size) => {
+			const first = edges.includes(leading);
+			if (!first && !edges.includes(trailing)) return;
+			const s = bestSnap(axis, r, others, container, t, [first ? 'start' : 'end']);
+			if (!s || (first && s.pos < 0)) return;
+			const length = r[size] + (first ? -s.delta : s.delta);
+			if (length < minimum) return;
+			r[size] = length;
+			if (first) r[axis] += s.delta;
+			guides.push(guide(axis, s, r, container));
+		};
+		snap('x', 'w', 'e', 'w');
+		snap('y', 'n', 's', 'h');
 		return { rect: r, guides };
+	}
+
+	/** Resize relative to the original pointer-down rectangle, never the
+	 * previous frame: going past a minimum and back should be reversible. */
+	function resizeFrom(rect, edges, dx, dy, others, container, threshold, minimum = 10) {
+		const r = { ...rect };
+		if (edges.includes('w')) {
+			r.x = Math.max(0, Math.min(rect.x + Math.round(dx), right(rect) - minimum));
+			r.w = right(rect) - r.x;
+		} else if (edges.includes('e')) r.w = Math.max(minimum, rect.w + Math.round(dx));
+		if (edges.includes('n')) {
+			r.y = Math.max(0, Math.min(rect.y + Math.round(dy), bottom(rect) - minimum));
+			r.h = bottom(rect) - r.y;
+		} else if (edges.includes('s')) r.h = Math.max(minimum, rect.h + Math.round(dy));
+		return snapResize(r, edges, others, container, threshold, minimum);
 	}
 
 	/**
@@ -234,5 +245,5 @@
 		return dx;
 	}
 
-	return { SNAP, snapMove, snapResize, align, spaceEvenly, normalize, lassoSelect, union, pasteOffset };
+	return { SNAP, snapMove, snapResize, resizeFrom, align, spaceEvenly, normalize, lassoSelect, union, pasteOffset };
 });

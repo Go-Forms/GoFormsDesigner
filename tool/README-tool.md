@@ -2,13 +2,37 @@
 
 The helper CLI behind the GoForms Designer extension. It parses
 `*-designer.go` into a JSON model, applies edits back to the source, keeps
-the paired handler stubs in step, and reports the control catalogue. All of
-the Go-parsing and Go-writing the extension does happens here — `src/` never
-touches Go source itself.
+the paired handler stubs in step, and reports the control catalogue.
+Go owns the syntax tree. The extension host checks and commits planned
+file changes, including those that cross multiple source files.
 
 **This directory is the only copy.** The extension builds this source on
 first activation and caches the binary in its global storage, rebuilding it
 whenever a file here is newer (see `src/goTool.ts`).
+
+## Editing a form
+
+The host starts `goformsdesigner session MainForm-designer.go` once per
+open form. Input and output are one JSON object per line. Each reply
+carries the same `id` and either `result` or `error`.
+
+```json
+{"id":1,"command":"open"}
+{"id":2,"command":"parse"}
+{"id":3,"command":"plan","ops":[{"op":"rename","id":"button1","value":"btnSave"}]}
+```
+
+`open` loads the source, model, project-aware catalog and ordered categories.
+`parse` refreshes the model. `plan` rereads the source and computes the edits
+in memory. A change contains a path, the expected previous contents (`null`
+for a new file) and the proposed contents. The host checks unsaved documents
+and disk contents before writing or undoing. A request cannot choose a new
+project path or ask the session to write files. End the session by closing
+stdin.
+
+For a single plan, pipe the same object without `id` and `command` to
+`go run . plan MainForm-designer.go`. Use a disposable project to try the
+standalone write commands below.
 
 ## Commands
 

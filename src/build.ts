@@ -17,6 +17,7 @@ import * as cp from 'child_process';
 import * as fs from 'fs';
 import * as path from 'path';
 import * as vscode from 'vscode';
+import { language, tr } from './i18n';
 import { findGo, GoNotFoundError } from './goTool';
 import { findAdb, findFyne, findNdk, findWasmExec, looksLikeNdk, ToolNotFoundError } from './tools';
 import { serveDirectory, stopAllServers } from './serve';
@@ -75,8 +76,11 @@ export async function resolveProject(uri?: vscode.Uri): Promise<Project | undefi
 		}
 	};
 
-	if (uri) {
-		add(findGoModUp(uri.fsPath));
+	if (uri?.fsPath) {
+		const root = findGoModUp(uri.fsPath);
+		if (root) return readProject(root);
+		vscode.window.showErrorMessage(tr('Откройте папку проекта GoForms с файлом go.mod.', 'Open the project folder containing go.mod.'));
+		return;
 	}
 	const active = vscode.window.activeTextEditor?.document.uri;
 	if (active?.scheme === 'file') {
@@ -99,14 +103,14 @@ export async function resolveProject(uri?: vscode.Uri): Promise<Project | undefi
 
 	let root: string | undefined;
 	if (candidates.length === 0) {
-		vscode.window.showErrorMessage('GoForms: no go.mod found. Open a GoForms project folder first.');
+		vscode.window.showErrorMessage(tr('Откройте папку проекта GoForms с файлом go.mod.', 'GoForms: no go.mod found. Open a GoForms project folder first.'));
 		return undefined;
 	} else if (candidates.length === 1) {
 		root = candidates[0];
 	} else {
 		const pick = await vscode.window.showQuickPick(
 			candidates.map((c) => ({ label: path.basename(c), description: c, root: c })),
-			{ title: 'GoForms: which project?' }
+			{ title: tr('Выберите проект GoForms', 'GoForms: which project?') }
 		);
 		root = pick?.root;
 	}
@@ -119,7 +123,8 @@ export async function resolveProject(uri?: vscode.Uri): Promise<Project | undefi
 export function readProject(root: string): Project {
 	const goMod = fs.readFileSync(path.join(root, 'go.mod'), 'utf8');
 	const module = /^module\s+(\S+)/m.exec(goMod)?.[1] ?? path.basename(root);
-	const name = module.split('/').pop() ?? module;
+	const name = module.replace(/^"|"$/g, '').split('/').pop()?.replace(/[\\:*?"<>|]/g, '_') || 'app';
+	if (name === '.' || name === '..') throw new Error(tr('Проверьте имя модуля в go.mod.', 'Check the module name in go.mod.'));
 
 	const project: Project = {
 		root,
@@ -165,7 +170,7 @@ export interface Step {
 /** A pseudoterminal that runs steps one after another and shows their
  * output. One terminal per project is kept and reused, so repeated builds
  * do not pile up tabs. */
-class BuildTerminal implements vscode.Pseudoterminal {
+export class BuildTerminal implements vscode.Pseudoterminal {
 	private readonly writeEmitter = new vscode.EventEmitter<string>();
 	private readonly closeEmitter = new vscode.EventEmitter<number | void>();
 	readonly onDidWrite = this.writeEmitter.event;
@@ -173,59 +178,78 @@ class BuildTerminal implements vscode.Pseudoterminal {
 
 	private child: cp.ChildProcess | undefined;
 	private opened = false;
-	private queue: Promise<void> = Promise.resolve();
+	private active = false;
+	private stopped = false;
+	private buffered = '';
 
 	open(): void {
 		this.opened = true;
+		if (this.buffered) this.writeEmitter.fire(this.buffered);
+		this.buffered = '';
 	}
 
 	close(): void {
 		this.opened = false;
+		this.stopped = true;
 		this.child?.kill();
 	}
 
 	handleInput(data: string): void {
-		// Ctrl+C in the terminal stops the running step.
-		if (data === '\x03') {
+		if (data === '\x03' && this.active) {
+			this.stopped = true;
 			this.child?.kill();
 		}
 	}
 
 	write(text: string): void {
-		this.writeEmitter.fire(text.replace(/\r?\n/g, '\r\n'));
+		const output = text.replace(/\r?\n/g, '\r\n');
+		if (this.opened) this.writeEmitter.fire(output);
+		else this.buffered = (this.buffered + output).slice(-65536);
 	}
 
-	/** Runs the steps after any already queued, reporting the first failure. */
-	run(title: string, steps: Step[]): Promise<boolean> {
-		const job = this.queue.then(() => this.runNow(title, steps));
-		this.queue = job.then(() => undefined, () => undefined);
-		return job;
+	// A second F5 while the form is open must never trigger a surprise
+	// relaunch when the user eventually closes it.
+	async run(title: string, steps: Step[]): Promise<boolean> {
+		if (this.active) {
+			void vscode.window.showInformationMessage(tr('Проект уже запущен или собирается. Нажмите Ctrl+C в терминале GoForms, чтобы остановить его.',
+				'This project is running or building. Press Ctrl+C in the GoForms terminal to stop it.'));
+			return false;
+		}
+		this.active = true;
+		this.stopped = false;
+		try { return await this.runNow(title, steps); }
+		finally { this.active = false; }
 	}
 
 	private async runNow(title: string, steps: Step[]): Promise<boolean> {
 		this.write(`\x1b[1m== ${title}\x1b[0m\n`);
 		const started = Date.now();
 		for (const step of steps) {
+			if (this.stopped) return false;
 			this.write(`\x1b[36m-- ${step.label}\x1b[0m\n`);
 			try {
 				if (step.run) {
 					await step.run((line) => this.write(line + '\n'));
 				} else if (step.cmd) {
 					const code = await this.spawn(step);
+					if (this.stopped) {
+						this.write(tr('Остановлено.\n', 'Stopped.\n'));
+						return false;
+					}
 					if (code !== 0) {
-						this.write(`\x1b[31m${path.basename(step.cmd)} exited with code ${code}\x1b[0m\n`);
-						this.write(`\x1b[31m== ${title}: FAILED\x1b[0m\n\n`);
+						this.write(`\x1b[31m${path.basename(step.cmd)} ${tr('завершился с кодом', 'exited with code')} ${code}\x1b[0m\n`);
+						this.write(`\x1b[31m== ${title} ${tr('— ошибка', '— failed')}\x1b[0m\n\n`);
 						return false;
 					}
 				}
 			} catch (err) {
 				this.write(`\x1b[31m${err instanceof Error ? err.message : String(err)}\x1b[0m\n`);
-				this.write(`\x1b[31m== ${title}: FAILED\x1b[0m\n\n`);
+				this.write(`\x1b[31m== ${title} ${tr('— ошибка', '— failed')}\x1b[0m\n\n`);
 				return false;
 			}
 		}
 		const secs = ((Date.now() - started) / 1000).toFixed(1);
-		this.write(`\x1b[32m== ${title}: done in ${secs}s\x1b[0m\n\n`);
+		this.write(`\x1b[32m== ${title} ${tr(`— готово за ${secs} с`, `— done in ${secs}s`)}\x1b[0m\n\n`);
 		return true;
 	}
 
@@ -241,16 +265,16 @@ class BuildTerminal implements vscode.Pseudoterminal {
 				windowsHide: true,
 			});
 			this.child = child;
-			child.stdout?.on('data', (d: Buffer) => this.write(d.toString()));
-			child.stderr?.on('data', (d: Buffer) => this.write(d.toString()));
+			child.stdout?.setEncoding('utf8').on('data', (text: string) => this.write(text));
+			child.stderr?.setEncoding('utf8').on('data', (text: string) => this.write(text));
 			child.on('error', (err) => {
-				this.child = undefined;
+				if (this.child === child) this.child = undefined;
 				reject(err);
 			});
 			child.on('close', (code, signal) => {
-				this.child = undefined;
-				if (signal) {
-					this.write(`(stopped by ${signal})\n`);
+				if (this.child === child) this.child = undefined;
+				if (signal && !this.stopped) {
+					this.write(tr(`Процесс остановлен (${signal}).\n`, `Stopped by ${signal}.\n`));
 				}
 				resolve(code ?? 1);
 			});
@@ -306,23 +330,45 @@ function buildDir(project: Project, target: Target): string {
 	return path.join(project.root, 'build', target);
 }
 
-/** Builds the desktop binary into build/desktop/. */
-export async function buildDesktop(project: Project): Promise<boolean> {
+/** Download explicit requirements without rewriting the project's versions.
+ * In offline mode the same command checks the local module cache. */
+export async function prepareProject(project: Project): Promise<boolean> {
+	const { go } = findGo();
+	const env = goEnv();
+	const offline = (env.GOPROXY ?? process.env.GOPROXY) === 'off';
+	const ok = await terminalFor(project).run(tr(`Подготовка ${project.name}`, `Preparing ${project.name}`), [{
+		label: offline ? tr('Проверка кеша модулей Go', 'Checking the Go module cache')
+			: tr('Загрузка зависимостей проекта', 'Downloading project dependencies'),
+		cmd: go, args: ['mod', 'download'], cwd: project.root, env,
+	}]);
+	if (ok) {
+		void vscode.window.showInformationMessage(tr(`Зависимости ${project.name} готовы.`, `Dependencies for ${project.name} are ready.`));
+	} else if (offline) {
+		void vscode.window.showWarningMessage(tr('Проверьте вывод Go. Для загрузки недостающих модулей подключитесь к сети и отключите goforms.build.offline.',
+			'Check the Go output. To fetch missing modules, connect to the internet and disable goforms.build.offline.'));
+	}
+	return ok;
+}
+
+function desktopSteps(project: Project, launch: boolean): Step[] {
 	const { go } = findGo();
 	const out = path.join(buildDir(project, 'desktop'), process.platform === 'win32' ? `${project.name}.exe` : project.name);
 	fs.mkdirSync(path.dirname(out), { recursive: true });
-	return terminalFor(project).run(`Build ${project.name} for desktop`, [
-		{ label: `Compiling for ${process.platform}`, cmd: go, args: ['build', '-o', out, '.'], cwd: project.root, env: goEnv() },
-		{ label: 'Output', run: async (w) => w(out) },
-	]);
+	return [
+		{ label: tr(`Компиляция для ${process.platform}`, `Compiling for ${process.platform}`), cmd: go, args: ['build', '-o', out, '.'], cwd: project.root, env: goEnv() },
+		launch
+			? { label: tr('Запуск приложения · Ctrl+C для остановки', 'Running · Ctrl+C to stop'), cmd: out, cwd: project.root }
+			: { label: tr('Результат сборки', 'Output'), run: async (w) => w(out) },
+	];
 }
 
-/** `go run .` - the quickest way to see a form. */
+export async function buildDesktop(project: Project): Promise<boolean> {
+	return terminalFor(project).run(tr(`Сборка ${project.name} для компьютера`, `Build ${project.name} for desktop`), desktopSteps(project, false));
+}
+
+/** Start the executable directly so Ctrl+C can stop the app itself on Windows. */
 export async function runDesktop(project: Project): Promise<boolean> {
-	const { go } = findGo();
-	return terminalFor(project).run(`Run ${project.name}`, [
-		{ label: 'go run', cmd: go, args: ['run', '.'], cwd: project.root, env: goEnv() },
-	]);
+	return terminalFor(project).run(tr(`Запуск ${project.name}`, `Run ${project.name}`), desktopSteps(project, true));
 }
 
 /** Builds the WebAssembly bundle into build/wasm/: the .wasm, Go's own
@@ -340,9 +386,9 @@ export async function buildWasm(
 	const wasmName = `${project.name}.wasm`;
 	fs.mkdirSync(outDir, { recursive: true });
 
-	const ok = await terminalFor(project).run(`Build ${project.name} for WebAssembly`, [
+	const ok = await terminalFor(project).run(tr(`Сборка ${project.name} для браузера`, `Build ${project.name} for WebAssembly`), [
 		{
-			label: 'Compiling for js/wasm',
+			label: tr('Компиляция для js/wasm', 'Compiling for js/wasm'),
 			cmd: go,
 			// -s -w: no symbol table or DWARF, which is a third of the file the
 			// browser would otherwise have to download.
@@ -351,7 +397,7 @@ export async function buildWasm(
 			env: goEnv({ GOOS: 'js', GOARCH: 'wasm', CGO_ENABLED: '0' }),
 		},
 		{
-			label: 'Assembling the page',
+			label: tr('Подготовка веб-страницы', 'Assembling the page'),
 			run: async (write) => {
 				const wasmExec = findWasmExec();
 				fs.copyFileSync(wasmExec.path, path.join(outDir, 'wasm_exec.js'));
@@ -393,19 +439,18 @@ export async function buildWasm(
 				}
 				const size = fs.statSync(path.join(outDir, wasmName)).size;
 				write(`${wasmName}: ${(size / 1024 / 1024).toFixed(1)} MB`);
-				write(`Output: ${outDir}`);
+				write(tr(`Папка сборки — ${outDir}`, `Output: ${outDir}`));
 			},
 		},
 	]);
 
 	if (ok && options.thenServe !== false) {
-		const choice = await vscode.window.showInformationMessage(
-			`WebAssembly build of ${project.name} is in build/wasm. A page loaded from disk cannot run it - browsers refuse .wasm over file:// - so it needs a server.`,
-			'Serve and open in browser'
-		);
-		if (choice) {
-			await serveWasm(context, project);
-		}
+		void vscode.window.showInformationMessage(
+			tr(`Приложение ${project.name} готово. Файлы лежат в build/wasm. Для запуска в браузере нужен локальный сервер.`, `WebAssembly build of ${project.name} is in build/wasm. A page loaded from disk cannot run it - browsers refuse .wasm over file:// - so it needs a server.`),
+			tr('Запустить в браузере', 'Serve and open in browser')
+		).then(choice => {
+			if (choice) void serveWasm(context, project).catch(error => offerSetup(context, error));
+		});
 	}
 	return ok;
 }
@@ -427,8 +472,8 @@ export async function serveWasm(context: vscode.ExtensionContext, project: Proje
 	const dir = buildDir(project, 'wasm');
 	if (!fs.existsSync(path.join(dir, 'index.html'))) {
 		const choice = await vscode.window.showWarningMessage(
-			`There is no WebAssembly build of ${project.name} yet.`,
-			'Build it'
+			tr(`Сначала соберите ${project.name} для браузера.`, `There is no WebAssembly build of ${project.name} yet.`),
+			tr('Собрать', 'Build it')
 		);
 		if (choice) {
 			await buildWasm(context, project);
@@ -470,7 +515,7 @@ export async function buildAndroid(context: vscode.ExtensionContext, project: Pr
 		if (!fs.existsSync(icon)) {
 			fs.copyFileSync(path.join(context.extensionPath, 'templates', 'common', 'Icon.png'), icon);
 			vscode.window.showInformationMessage(
-				`GoForms: wrote a placeholder Icon.png into ${project.name} - Android needs a launcher icon. Replace it with your own.`
+				tr(`В папку ${project.name} добавлен пример значка Icon.png. Замените его своим значком перед публикацией приложения для Android.`, `GoForms: wrote a placeholder Icon.png into ${project.name} - Android needs a launcher icon. Replace it with your own.`)
 			);
 		}
 	}
@@ -479,16 +524,16 @@ export async function buildAndroid(context: vscode.ExtensionContext, project: Pr
 	}
 
 	const startedAt = Date.now();
-	const ok = await terminalFor(project).run(`Build ${project.name} for Android (${target})`, [
+	const ok = await terminalFor(project).run(tr(`Сборка ${project.name} для Android (${target})`, `Build ${project.name} for Android (${target})`), [
 		{
-			label: `Packaging with ${fyne}`,
+			label: tr(`Упаковка через ${fyne}`, `Packaging with ${fyne}`),
 			cmd: fyne,
 			args,
 			cwd: project.root,
 			env: goEnv({ ANDROID_NDK_HOME: ndk, ANDROID_NDK_ROOT: ndk, CGO_ENABLED: '1' }),
 		},
 		{
-			label: 'Collecting the APK',
+			label: tr('Поиск готового APK', 'Collecting the APK'),
 			run: async (write) => {
 				// fyne writes <name>.apk beside go.mod; anything that new is ours.
 				const apks = fs
@@ -497,7 +542,7 @@ export async function buildAndroid(context: vscode.ExtensionContext, project: Pr
 					.map((f) => path.join(project.root, f))
 					.filter((f) => fs.statSync(f).mtimeMs >= startedAt - 1000);
 				if (apks.length === 0) {
-					throw new Error('fyne package finished but no .apk appeared in the project folder.');
+					throw new Error(tr('Команда fyne package завершилась, но в папке проекта нет нового файла APK.', 'fyne package finished but no .apk appeared in the project folder.'));
 				}
 				for (const apk of apks) {
 					const dest = path.join(outDir, path.basename(apk));
@@ -511,8 +556,8 @@ export async function buildAndroid(context: vscode.ExtensionContext, project: Pr
 
 	if (ok) {
 		const choice = await vscode.window.showInformationMessage(
-			`Android build of ${project.name} is in build/android.`,
-			'Install on connected device'
+			tr(`Приложение ${project.name} для Android готово. Файл APK лежит в build/android.`, `Android build of ${project.name} is in build/android.`),
+			tr('Установить на устройство', 'Install on connected device')
 		);
 		if (choice) {
 			await installAndroid(context, project);
@@ -533,14 +578,14 @@ export async function installAndroid(context: vscode.ExtensionContext, project: 
 	const dir = buildDir(project, 'android');
 	const apks = fs.existsSync(dir) ? fs.readdirSync(dir).filter((f) => f.toLowerCase().endsWith('.apk')) : [];
 	if (apks.length === 0) {
-		vscode.window.showWarningMessage(`There is no Android build of ${project.name} yet - build one first.`);
+		vscode.window.showWarningMessage(tr(`Сначала соберите ${project.name} для Android.`, `There is no Android build of ${project.name} yet - build one first.`));
 		return false;
 	}
 	apks.sort((a, b) => fs.statSync(path.join(dir, b)).mtimeMs - fs.statSync(path.join(dir, a)).mtimeMs);
 	const apk = path.join(dir, apks[0]);
-	return terminalFor(project).run(`Install ${path.basename(apk)}`, [
-		{ label: 'Devices', cmd: adb, args: ['devices'] },
-		{ label: 'Installing (USB debugging must be enabled on the phone)', cmd: adb, args: ['install', '-r', apk] },
+	return terminalFor(project).run(tr(`Установка ${path.basename(apk)}`, `Install ${path.basename(apk)}`), [
+		{ label: tr('Подключённые устройства', 'Devices'), cmd: adb, args: ['devices'] },
+		{ label: tr('Установка. На телефоне должна быть включена отладка по USB.', 'Installing (USB debugging must be enabled on the phone)'), cmd: adb, args: ['install', '-r', apk] },
 	]);
 }
 
@@ -555,7 +600,7 @@ export type Guide = 'android' | 'fyne' | 'wasm';
  * they are needed, since "download the NDK" is the one step that cannot be
  * done offline and the guide's job is to make it the only one. */
 export async function openGuide(context: vscode.ExtensionContext, guide: Guide): Promise<void> {
-	const lang = vscode.env.language.toLowerCase().startsWith('ru') ? '.ru' : '';
+	const lang = language() === 'ru' ? '.ru' : '';
 	const candidates = [`setup-${guide}${lang}.md`, `setup-${guide}.md`];
 	for (const name of candidates) {
 		const uri = vscode.Uri.joinPath(context.extensionUri, 'docs', name);
@@ -564,7 +609,7 @@ export async function openGuide(context: vscode.ExtensionContext, guide: Guide):
 			return;
 		}
 	}
-	vscode.window.showErrorMessage(`GoForms: the ${guide} setup guide is missing from the extension.`);
+	vscode.window.showErrorMessage(tr(`В расширении нет инструкции по настройке ${guide}.`, `GoForms: the ${guide} setup guide is missing from the extension.`));
 }
 
 /** Turns a missing tool into the choices that fix it: open the guide, or
@@ -580,28 +625,28 @@ async function offerSetup(context: vscode.ExtensionContext, err: unknown): Promi
 	}
 
 	const guide: Guide = err.tool === 'fyne' ? 'fyne' : 'android';
-	const setPath = err.tool === 'fyne' ? 'Set fyne path...' : err.tool === 'ndk' ? 'Set NDK path...' : undefined;
+	const setPath = err.tool === 'fyne' ? tr('Указать путь к fyne…', 'Set fyne path...') : err.tool === 'ndk' ? tr('Указать путь к NDK…', 'Set NDK path...') : undefined;
 	const summary =
 		err.tool === 'fyne'
-			? 'The fyne command-line tool is not installed (or not visible to the editor). It packages the Android app.'
+			? tr('Редактор не нашёл утилиту fyne. Она нужна для сборки приложения под Android.', 'The fyne command-line tool is not installed (or not visible to the editor). It packages the Android app.')
 			: err.tool === 'ndk'
-				? 'The Android NDK is not installed (or not where the extension looks). It holds the compiler an Android build needs.'
-				: 'adb is not installed (or not visible to the editor). It is how an APK gets onto a phone.';
+				? tr('Редактор не нашёл Android NDK. В него входит компилятор для сборки приложения под Android.', 'The Android NDK is not installed (or not where the extension looks). It holds the compiler an Android build needs.')
+				: tr('Редактор не нашёл adb. Эта утилита устанавливает APK на телефон.', 'adb is not installed (or not visible to the editor). It is how an APK gets onto a phone.');
 
-	const choices = ['Open setup guide', 'Where did it look?'];
+	const choices = [tr('Открыть инструкцию', 'Open setup guide'), tr('Где искали?', 'Where did it look?')];
 	if (setPath) {
 		choices.splice(1, 0, setPath);
 	}
 	const choice = await vscode.window.showErrorMessage(`GoForms: ${summary}`, { modal: true }, ...choices);
-	if (choice === 'Open setup guide') {
+	if (choice === tr('Открыть инструкцию', 'Open setup guide')) {
 		await openGuide(context, guide);
-	} else if (choice === 'Where did it look?') {
+	} else if (choice === tr('Где искали?', 'Where did it look?')) {
 		const channel = vscode.window.createOutputChannel('GoForms');
 		context.subscriptions.push(channel);
 		channel.clear();
 		channel.appendLine(err.message);
 		channel.show(true);
-	} else if (choice === setPath) {
+	} else if (setPath && choice === setPath) {
 		if (err.tool === 'fyne') {
 			await setFynePath();
 		} else {
@@ -615,7 +660,7 @@ export async function setNdkPath(): Promise<void> {
 		canSelectFolders: true,
 		canSelectFiles: false,
 		canSelectMany: false,
-		title: 'Select the Android NDK folder (the one containing source.properties and toolchains/)',
+		title: tr('Выберите папку Android NDK с файлом source.properties и папкой toolchains', 'Select the Android NDK folder (the one containing source.properties and toolchains/)'),
 	});
 	if (!picked?.length) {
 		return;
@@ -623,16 +668,16 @@ export async function setNdkPath(): Promise<void> {
 	const chosen = picked[0].fsPath;
 	if (!looksLikeNdk(chosen)) {
 		const go = await vscode.window.showWarningMessage(
-			`${chosen} does not look like an NDK root (no toolchains/llvm/prebuilt inside). Use it anyway?`,
-			'Use it',
-			'Cancel'
+			tr(`В папке ${chosen} нет toolchains/llvm/prebuilt. Всё равно использовать её для NDK?`, `${chosen} does not look like an NDK root (no toolchains/llvm/prebuilt inside). Use it anyway?`),
+			tr('Использовать', 'Use it'),
+			tr('Отмена', 'Cancel')
 		);
-		if (go !== 'Use it') {
+		if (go !== tr('Использовать', 'Use it')) {
 			return;
 		}
 	}
 	await vscode.workspace.getConfiguration('goforms').update('androidNdkPath', chosen, vscode.ConfigurationTarget.Global);
-	vscode.window.showInformationMessage(`GoForms: Android NDK path set to ${chosen}.`);
+	vscode.window.showInformationMessage(tr(`Указана папка Android NDK — ${chosen}.`, `GoForms: Android NDK path set to ${chosen}.`));
 }
 
 export async function setFynePath(): Promise<void> {
@@ -640,13 +685,13 @@ export async function setFynePath(): Promise<void> {
 		canSelectFolders: false,
 		canSelectFiles: true,
 		canSelectMany: false,
-		title: 'Select the fyne executable',
+		title: tr('Выберите исполняемый файл fyne', 'Select the fyne executable'),
 	});
 	if (!picked?.length) {
 		return;
 	}
 	await vscode.workspace.getConfiguration('goforms').update('fynePath', picked[0].fsPath, vscode.ConfigurationTarget.Global);
-	vscode.window.showInformationMessage(`GoForms: fyne path set to ${picked[0].fsPath}.`);
+	vscode.window.showInformationMessage(tr(`Выбран исполняемый файл fyne — ${picked[0].fsPath}.`, `GoForms: fyne path set to ${picked[0].fsPath}.`));
 }
 
 // ---------------------------------------------------------------------------
@@ -666,14 +711,21 @@ export function registerBuildCommands(context: vscode.ExtensionContext): void {
 	};
 
 	context.subscriptions.push(
+		vscode.window.onDidCloseTerminal(terminal => {
+			for (const [root, entry] of terminals) {
+				if (entry.terminal === terminal) terminals.delete(root);
+			}
+		}),
+		{ dispose() { for (const entry of terminals.values()) entry.terminal.dispose(); terminals.clear(); } },
+		vscode.commands.registerCommand('goforms.prepareProject', withProject(prepareProject)),
 		vscode.commands.registerCommand('goforms.build', withProject(async (project) => {
 			const pick = await vscode.window.showQuickPick(
 				[
-					{ label: '$(device-desktop) Desktop', description: `go build for ${process.platform}`, target: 'desktop' as Target },
-					{ label: '$(globe) WebAssembly', description: 'GOOS=js GOARCH=wasm, plus the loader page', target: 'wasm' as Target },
-					{ label: '$(device-mobile) Android', description: 'fyne package -os android (needs the NDK)', target: 'android' as Target },
+					{ label: tr('$(device-desktop) Компьютер', '$(device-desktop) Desktop'), description: tr(`go build для ${process.platform}`, `go build for ${process.platform}`), target: 'desktop' as Target },
+					{ label: '$(globe) WebAssembly', description: tr('Приложение js/wasm и страница для запуска', 'GOOS=js GOARCH=wasm, plus the loader page'), target: 'wasm' as Target },
+					{ label: '$(device-mobile) Android', description: tr('Установочный файл APK. Нужен Android NDK', 'fyne package -os android (needs the NDK)'), target: 'android' as Target },
 				],
-				{ title: `GoForms: build ${project.name} for...` }
+				{ title: tr(`Для какой платформы собрать ${project.name}?`, `GoForms: build ${project.name} for...`) }
 			);
 			if (!pick) return;
 			await buildFor(context, project, pick.target);
@@ -687,8 +739,8 @@ export function registerBuildCommands(context: vscode.ExtensionContext): void {
 			const stopped = stopAllServers();
 			vscode.window.showInformationMessage(
 				stopped === 0
-					? 'GoForms: no WebAssembly server is running.'
-					: `GoForms: stopped ${stopped === 1 ? 'the server' : `${stopped} servers`}.`
+					? tr('Нет запущенных серверов WebAssembly.', 'GoForms: no WebAssembly server is running.')
+					: tr(`Серверов остановлено — ${stopped}.`, `Servers stopped: ${stopped}.`)
 			);
 		}),
 		vscode.commands.registerCommand('goforms.buildAndroid', withProject((p) => buildAndroid(context, p))),
@@ -699,11 +751,11 @@ export function registerBuildCommands(context: vscode.ExtensionContext): void {
 			if (!guide) {
 				const pick = await vscode.window.showQuickPick(
 					[
-						{ label: 'Android: NDK and fyne CLI', guide: 'android' as Guide },
-						{ label: 'fyne CLI', guide: 'fyne' as Guide },
+						{ label: tr('Android, NDK и утилита fyne', 'Android: NDK and fyne CLI'), guide: 'android' as Guide },
+						{ label: tr('Утилита fyne', 'fyne CLI'), guide: 'fyne' as Guide },
 						{ label: 'WebAssembly', guide: 'wasm' as Guide },
 					],
-					{ title: 'GoForms: which setup guide?' }
+					{ title: tr('Выберите инструкцию по настройке', 'GoForms: which setup guide?') }
 				);
 				if (!pick) return;
 				guide = pick.guide;

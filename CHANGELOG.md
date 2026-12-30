@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.14.0
+
+### Для первой формы и работы на скорость
+
+- Панель элементов слева, форма в центре, свойства, события и структура справа. Ширину панелей можно менять. По Alt+0 форма занимает всю рабочую область. Поиск понимает русские и английские названия.
+- В «Быстром старте» выберите папку и введите имя проекта. Поле и кнопку можно добавить одним действием. Двойной щелчок открывает обработчик.
+- Alt+1, Alt+2 и Alt+3 переводят курсор к поиску элемента, свойства или события. Alt+F1 открывает раздел выбранного элемента в едином руководстве. В нём есть справка по 44 типам и примеры Go.
+- Русский выбран по умолчанию. Переключатель EN/RU меняет язык конструктора. При создании проекта на выбранном языке доступны тексты интерфейса, примеры и инструкции.
+- Новый шаблон «Участники соревнования» включает таблицу, поиск, сортировку, карточку записи, проверку ввода и CSV. Все пять шаблонов используют GoForms v0.5.0. Зависимости можно заранее загрузить для работы без сети. В редакторе доступны 45 заготовок Go.
+- В свойствах формы можно выбрать кнопки для Enter и Esc и включить перехват клавиш. Появились события для проверки ввода и ошибок привязки данных. В старых проектах настройки зависят от версии GoForms.
+- Конструктор переиспользует запущенный процесс Go. Последовательные правки применяются по порядку. Отмена проверяет версию каждого изменяемого файла и сохраняет посторонние правки. Переименование и переход к обработчикам учитывают несколько файлов одной формы.
+- Исправлены изменение размера за углы, выбор вложенных элементов, работа сочетаний с русской раскладкой, отладка и завершение настольного приложения. Удалены недоступные события формы.
+
+### English
+
+- A resizable Toolbox, canvas, Properties, Events and form outline. Search in English or Russian, pin favorites and use Alt+0 for a full-width canvas.
+- Choose Quick Start, add a text box and a button in one action, then double-click to open the handler. Alt+1, Alt+2 and Alt+3 focus search. Alt+F1 jumps straight to the current control in a single offline manual with 44 types.
+- Russian is the default. Choose EN in the designer or run GoForms → Language / Язык for English. New project text, examples and guides follow your selection.
+- Five GoForms v0.5.0 starter projects including Contest participants with validation, filtering, sorting and CSV files. Prepare dependencies in advance for offline work. Use 45 Go snippets in the editor.
+- Assign Enter and Escape buttons, preview keyboard input and handle binding errors in compatible projects. Older projects hide unsupported settings.
+- Editing reuses a Go process per form. Queued actions and conflict checks protect manual edits. Renaming and event navigation cover forms split across multiple files.
+- Improved resizing, nested selection, keyboard layouts, debugging and stopping desktop apps. Removed unavailable form events.
+
 ## 0.13.0
 
 What the NetForms designer learned, brought back to GoForms.

@@ -6,30 +6,20 @@
 // and every edit goes out to the helper CLI and comes back as a fresh model.
 import * as fs from 'fs';
 import * as vscode from 'vscode';
+import { language, chooseLanguage, tr, Language } from './i18n';
+import { FormHistory } from './history';
 import { GoFormsTool, ThemeModel, ThemeOp } from './goTool';
 
 /** Messages sent FROM the webview TO this provider. */
 type InboundMessage =
-	| { type: 'ready' }
+	| { type: 'ready' | 'undo' | 'redo' | 'source' }
+	| { type: 'language'; language: Language }
 	| { type: 'apply'; ops: ThemeOp[] };
 
-/** Messages sent FROM this provider TO the webview. */
-type OutboundMessage =
-	| { type: 'model'; model: ThemeModel }
-	| { type: 'error'; message: string }
-	| { type: 'parseError'; message: string };
-
 class ThemeDocumentSession {
-	/**
-	 * The file content as this session last left it on disk.
-	 *
-	 * The helper writes the file directly, so VS Code notices and fires
-	 * onDidChangeTextDocument with our own edit coming back at us. Reloading
-	 * for that would rebuild the panel under the pointer after every colour
-	 * change; only a change that does not match what we wrote is a real
-	 * outside edit.
-	 */
-	private lastWrittenText: string | undefined;
+	private lastWrittenText?: string;
+	private queue: Promise<void> = Promise.resolve();
+	private readonly history = new FormHistory(() => this.document.isDirty);
 
 	constructor(
 		private readonly tool: GoFormsTool,
@@ -37,53 +27,50 @@ class ThemeDocumentSession {
 		private readonly panel: vscode.WebviewPanel
 	) {}
 
-	private post(message: OutboundMessage): void {
-		this.panel.webview.postMessage(message);
+	private show(model: ThemeModel): void {
+		void this.panel.webview.postMessage({ type: 'model', model, ...this.history.state, language: language() });
 	}
 
-	isSelfWrite(text: string): boolean {
-		return this.lastWrittenText !== undefined && text === this.lastWrittenText;
+	refresh(doc: vscode.TextDocument): void {
+		if (doc.uri.toString() !== this.document.uri.toString() || doc.isDirty) return;
+		if (doc.getText() !== this.lastWrittenText) this.enqueue({ type: 'ready' });
 	}
 
-	private noteWritten(filePath: string): void {
-		try {
-			this.lastWrittenText = fs.readFileSync(filePath, 'utf8');
-		} catch {
-			// Unreadable: treat the next change as external. A redundant
-			// refresh is better than a stale panel.
-			this.lastWrittenText = undefined;
+	enqueue(message: InboundMessage): void {
+		this.queue = this.queue.then(() => this.handle(message)).catch(error => {
+			void this.panel.webview.postMessage({
+				type: message.type === 'ready' ? 'parseError' : 'error',
+				message: error instanceof Error ? error.message : String(error),
+			});
+		});
+	}
+
+	private async handle(message: InboundMessage): Promise<void> {
+		const file = this.document.uri.fsPath;
+		switch (message.type) {
+			case 'source':
+				await vscode.commands.executeCommand('vscode.openWith', this.document.uri, 'default');
+				return;
+			case 'language':
+				await chooseLanguage(message.language);
+				return;
+			case 'apply': {
+				const plan = await this.tool.themePlan(file, message.ops);
+				if (this.document.isClosed) return;
+				this.history.commit(plan.changes);
+				this.lastWrittenText = plan.changes[0]?.after ?? this.lastWrittenText;
+				this.show(plan.model);
+				return;
+			}
+			case 'undo': case 'redo':
+				this.history.step(message.type === 'undo');
+				this.lastWrittenText = fs.readFileSync(file, 'utf8');
+				break;
+			case 'ready': break;
+			default: return;
 		}
+		this.show(await this.tool.themeParse(file));
 	}
-
-	async sendModel(): Promise<void> {
-		const filePath = this.document.uri.fsPath;
-		try {
-			this.post({ type: 'model', model: await this.tool.themeParse(filePath) });
-		} catch (err) {
-			this.post({ type: 'parseError', message: describeError(err) });
-		}
-	}
-
-	async handleMessage(message: InboundMessage): Promise<void> {
-		if (message.type === 'ready') {
-			await this.sendModel();
-			return;
-		}
-		const filePath = this.document.uri.fsPath;
-		try {
-			const model = await this.tool.themeApply(filePath, message.ops);
-			this.noteWritten(filePath);
-			this.post({ type: 'model', model });
-		} catch (err) {
-			// The apply rolled itself back, so the panel still describes the
-			// file - re-sending the model would only make it flicker.
-			this.post({ type: 'error', message: describeError(err) });
-		}
-	}
-}
-
-function describeError(err: unknown): string {
-	return err instanceof Error ? err.message : String(err);
 }
 
 export class GoFormsThemeEditorProvider implements vscode.CustomTextEditorProvider {
@@ -105,20 +92,23 @@ export class GoFormsThemeEditorProvider implements vscode.CustomTextEditorProvid
 		const session = new ThemeDocumentSession(new GoFormsTool(this.context), document, webviewPanel);
 
 		const messageSub = webviewPanel.webview.onDidReceiveMessage((message: InboundMessage) => {
-			void session.handleMessage(message);
+			session.enqueue(message);
 		});
 
 		// Hand-edits to the file in a text tab open beside this one should
 		// show up here, or the panel silently drifts from what is on disk.
-		const changeSub = vscode.workspace.onDidChangeTextDocument((e) => {
-			if (e.document.uri.toString() !== document.uri.toString()) return;
-			if (session.isSelfWrite(e.document.getText())) return;
-			void session.sendModel();
+		const changeSub = vscode.workspace.onDidChangeTextDocument(e => session.refresh(e.document));
+		const saveSub = vscode.workspace.onDidSaveTextDocument(doc => session.refresh(doc));
+		const languageSub = vscode.workspace.onDidChangeConfiguration(e => {
+			if (e.affectsConfiguration('goforms.language')) {
+				void webviewPanel.webview.postMessage({ type: 'language', language: language() });
+			}
 		});
-
 		webviewPanel.onDidDispose(() => {
 			messageSub.dispose();
 			changeSub.dispose();
+			saveSub.dispose();
+			languageSub.dispose();
 		});
 	}
 
@@ -135,20 +125,22 @@ export class GoFormsThemeEditorProvider implements vscode.CustomTextEditorProvid
 		].join('; ');
 
 		return /* html */ `<!DOCTYPE html>
-<html lang="en">
+<html lang="${language()}">
 <head>
 	<meta charset="UTF-8" />
 	<meta http-equiv="Content-Security-Policy" content="${csp}" />
 	<meta name="viewport" content="width=device-width, initial-scale=1.0" />
 	<link href="${styleUri}" rel="stylesheet" />
-	<title>GoForms Theme</title>
+	<title>${tr('Тема GoForms', 'GoForms Theme')}</title>
 </head>
 <body>
+	<header id="theme-tools"></header>
 	<div id="app">
 		<div id="fields"></div>
 		<div id="preview"></div>
 	</div>
-	<div id="toast-stack"></div>
+	<div id="toast-stack" role="status"></div>
+	<script nonce="${nonce}" src="${webview.asWebviewUri(vscode.Uri.joinPath(this.context.extensionUri, 'media', 'ui.js'))}"></script>
 	<script nonce="${nonce}" src="${scriptUri}"></script>
 </body>
 </html>`;
@@ -179,7 +171,7 @@ export function register(context: vscode.ExtensionContext): vscode.Disposable[] 
 		const target = uri ?? (await findStylesFile());
 		if (!target) {
 			vscode.window.showWarningMessage(
-				'GoForms: no *-styles.go found in this workspace. Create a project with a theme, or add the file yourself - it needs one goforms.Theme{...} literal.'
+				tr('В проекте нет файла *-styles.go. Создайте тему командой GoForms или добавьте в файл определение goforms.Theme{...}.', 'GoForms: no *-styles.go found in this workspace. Create a project with a theme, or add the file yourself - it needs one goforms.Theme{...} literal.')
 			);
 			return;
 		}
@@ -189,7 +181,7 @@ export function register(context: vscode.ExtensionContext): vscode.Disposable[] 
 	const openAsTextReg = vscode.commands.registerCommand('goforms.openThemeAsText', async (uri?: vscode.Uri) => {
 		const target = uri ?? (await findStylesFile());
 		if (!target) {
-			vscode.window.showWarningMessage('GoForms: no *-styles.go found in this workspace.');
+			vscode.window.showWarningMessage(tr('Откройте проект с файлом темы *-styles.go.', 'GoForms: no *-styles.go found in this workspace.'));
 			return;
 		}
 		await vscode.commands.executeCommand('vscode.openWith', target, 'default');
@@ -211,7 +203,7 @@ async function findStylesFile(): Promise<vscode.Uri | undefined> {
 	}
 	const picked = await vscode.window.showQuickPick(
 		found.map((uri) => ({ label: vscode.workspace.asRelativePath(uri), uri })),
-		{ title: 'GoForms: which theme?' }
+		{ title: tr('Выберите тему для редактирования', 'GoForms: which theme?') }
 	);
 	return picked?.uri;
 }

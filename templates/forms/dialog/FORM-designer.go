@@ -13,8 +13,7 @@ type {{FORM}} struct {
 	btnCancel  *goforms.Button
 }
 
-// New{{FORM}} mirrors "new {{FORM}}()". Show it with ShowDialog and read
-// what it closed with: goforms.DialogOK or goforms.DialogCancel.
+// Open with ShowDialogAsync to receive DialogOK or DialogCancel.
 func New{{FORM}}() *{{FORM}} {
 	f := &{{FORM}}{Form: goforms.NewForm("{{FORM}}", 400, 180)}
 	f.initializeComponent()

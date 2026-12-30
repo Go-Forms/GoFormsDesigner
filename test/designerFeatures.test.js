@@ -151,9 +151,9 @@ test('the arrows nudge, Ctrl by eight, Shift resizes', () => {
 	dom.keydown({ key: 'ArrowRight', target: dom.document.body });
 	assert.deepEqual(lastOps(dom), [{ op: 'setBounds', id: 'a', x: 11, y: 10, w: 90, h: 30 }]);
 	dom.keydown({ key: 'ArrowDown', ctrlKey: true, target: dom.document.body });
-	assert.deepEqual(lastOps(dom), [{ op: 'setBounds', id: 'a', x: 10, y: 18, w: 90, h: 30 }]);
+	assert.deepEqual(lastOps(dom), [{ op: 'setBounds', id: 'a', x: 11, y: 18, w: 90, h: 30 }]);
 	dom.keydown({ key: 'ArrowLeft', shiftKey: true, target: dom.document.body });
-	assert.deepEqual(lastOps(dom), [{ op: 'setBounds', id: 'a', x: 10, y: 10, w: 89, h: 30 }]);
+	assert.deepEqual(lastOps(dom), [{ op: 'setBounds', id: 'a', x: 11, y: 18, w: 89, h: 30 }]);
 });
 
 test('in a flow the arrows change the order', () => {
@@ -351,14 +351,12 @@ test('a selected TabControl\'s smart tag adds a tab', () => {
 
 test('the outline lists the controls front first, with a container\'s inside it', () => {
 	const dom = boot([ctl('a', 'Button'), ctl('pnl', 'Panel', { w: 200, h: 100 }), ctl('inner', 'Button', { parent: 'pnl' })]);
-	dom.tabs.outline.dispatch('click', {});
 	const rows = dom.el('outline-panel').children.filter((c) => c.className.startsWith('ol-node')).map((c) => c.dataset.id);
 	assert.deepEqual(rows, ['', 'pnl', 'inner', 'a']);
 });
 
 test('a drop above a sibling in the outline brings the control in front of it', () => {
 	const dom = boot([ctl('a', 'Button'), ctl('b', 'Button'), ctl('c', 'Button')]);
-	dom.tabs.outline.dispatch('click', {});
 	const row = (id) => dom.el('outline-panel').children.find((c) => c.dataset.id === id);
 	row('a').dispatch('dragstart', {});
 	row('c').dispatch('drop', { clientY: 0 });
@@ -392,8 +390,7 @@ test('a project control in the toolbox is added with where it comes from', () =>
 	catalog['widgets.Gauge'] = desc({ Type: 'widgets.Gauge', Category: 'Project Controls', IsContainer: true, Custom: custom, DefaultW: 200, DefaultH: 100 });
 	try {
 		const dom = boot([]);
-		dom.tabs.controls.dispatch('click', {});
-		const item = dom.el('controls-panel').children.find((c) => c.className === 'toolbox-item' && c.textContent === 'Gauge');
+		const item = dom.el('controls-panel').descendants.find((c) => c.className === 'toolbox-item' && c.textContent === 'Gauge');
 		assert.ok(item, 'the project control is not in the toolbox');
 		item.dispatch('click', {});
 		const add = lastOps(dom)[0];

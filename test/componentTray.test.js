@@ -166,7 +166,6 @@ test('adding a component from the toolbox sends no bounds and no parent', () => 
 	// A Panel is selected when the Timer is added. A visual control would be
 	// parented onto it; a component must not be, because it cannot be on it.
 	const dom = boot([{ id: 'pnl1', type: 'Panel', parent: '', x: 0, y: 0, w: 200, h: 150, supported: true }]);
-	dom.tabs.controls.dispatch('click', {});
 	const panelEl = canvasCtrls(dom).find((e) => e.dataset.id === 'pnl1');
 	panelEl.dispatch('mousedown', { clientX: 0, clientY: 0 });
 
@@ -188,8 +187,7 @@ test('adding a component from the toolbox sends no bounds and no parent', () => 
 
 test('the toolbox groups components separately', () => {
 	const dom = boot([button('btn1')]);
-	dom.tabs.controls.dispatch('click', {});
-	const groups = dom.el('controls-panel').querySelectorAll('.toolbox-group').map((e) => e.textContent);
+	const groups = dom.el('controls-panel').querySelectorAll('.toolbox-group').map((e) => e.querySelector('.gf-label').textContent);
 	assert.ok(groups.includes('Components'), `no Components group: ${groups.join(', ')}`);
 });
 

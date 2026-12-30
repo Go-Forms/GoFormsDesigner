@@ -64,11 +64,21 @@ const noTokensLeft = (files) => {
 };
 
 // Every project is templates/common plus one of these.
-const projectTemplates = ['empty', 'example', 'android', 'web'];
+const projectTemplates = ['empty', 'example', 'participants', 'android', 'web'];
 
 test('the common template substitutes every token', () => {
 	noTokensLeft(render(path.join(templates, 'common'), tokensFor('myapp', true)));
 });
+
+function renderProject(template) {
+	const tokens = tokensFor('myapp', false);
+	const common = render(path.join(templates, 'common'), tokens);
+	const specific = render(path.join(templates, template), tokens);
+	for (const f of Object.keys(specific)) {
+		assert.ok(!(f in common), template + ' would overwrite common/' + f);
+	}
+	return { ...common, ...specific };
+}
 
 for (const template of projectTemplates) {
 	test(`the ${template} template substitutes every token`, () => {
@@ -76,7 +86,7 @@ for (const template of projectTemplates) {
 	});
 
 	test(`the ${template} template names the published module`, () => {
-		const files = render(path.join(templates, template), tokensFor('myapp', false));
+		const files = renderProject(template);
 		assert.match(files['go.mod'], /require\b[\s\S]*github\.com\/Go-Forms\/GoForms/);
 		// A project with no local checkout is not pinned to this machine:
 		// nothing redirects the framework itself to a path on disk.
@@ -93,7 +103,7 @@ for (const template of projectTemplates) {
 	// redirect is what makes those projects usable, and losing it would be
 	// invisible until someone typed.
 	test(`the ${template} template redirects the browser shim`, () => {
-		const files = render(path.join(templates, template), tokensFor('myapp', false));
+		const files = renderProject(template);
 		assert.match(
 			files['go.mod'],
 			/replace\s+github\.com\/fyne-io\/glfw-js\s+=>\s+github\.com\/Go-Forms\/glfw-js\s+v\d+\.\d+\.\d+/

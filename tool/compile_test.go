@@ -5,6 +5,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -140,7 +141,18 @@ func (mf *MainForm) initializeComponent() {
 		ops = append(ops, Op{Op: "add", ID: id, Type: typ, X: 1, Y: 1, W: 50, H: 50, Text: typ, Props: props, Events: events, ToolTips: tips, Bindings: binds, Collection: items})
 		ops = append(ops, special...)
 	}
-	ops = append(ops, Op{Op: "setProp", Prop: "icon", Value: "resources/dot.png"})
+	ops = append(ops,
+		Op{Op: "setProp", Prop: "icon", Value: "resources/dot.png"},
+		Op{Op: "setProp", Prop: "acceptButton", Value: "cButton"},
+		Op{Op: "setProp", Prop: "cancelButton", Value: "cButton"},
+		Op{Op: "setProp", Prop: "keyPreview", Value: "true"},
+	)
+	for _, ev := range formDesc.Events {
+		h := "form_" + ev
+		ops = append(ops, Op{Op: "setEvent", Event: ev, Handler: h})
+		arg, _ := eventArgType(formDesc, ev)
+		handlers = append(handlers, h+" "+arg)
+	}
 	// Every column setting the designer writes.
 	ops = append(ops, Op{Op: "setColumns", ID: "cDataGridView", Columns: []GridColumnSpec{
 		{Title: "ID", Width: 60, ReadOnly: true, Hidden: true},
@@ -240,7 +252,7 @@ func compileModule(t *testing.T, framework, run, formImport string) (string, fun
 	// The app needs the framework's own requirements; borrowing its go.mod
 	// lines keeps the versions identical to what it was tested with.
 	require := gomod[strings.Index(string(gomod), "require"):]
-	write("go.mod", "module example.com/compilecheck\n\ngo 1.23.0\n\nrequire "+goformsImportPath+" v0.0.0\n\nreplace "+goformsImportPath+" => "+filepath.ToSlash(framework)+"\n\n"+string(require))
+	write("go.mod", "module example.com/compilecheck\n\ngo 1.23.0\n\nrequire "+goformsImportPath+" v0.0.0\n\nreplace "+goformsImportPath+" => "+strconv.Quote(filepath.ToSlash(framework))+"\n\n"+string(require))
 	write("go.sum", string(gosum))
 	write("main.go", `package main
 
@@ -262,7 +274,7 @@ func main() {
 func buildWasm(root string) ([]byte, error) {
 	cmd := exec.Command("go", "build", "-o", os.DevNull, ".")
 	cmd.Dir = root
-	cmd.Env = append(os.Environ(), "GOOS=js", "GOARCH=wasm", "GOFLAGS=-mod=mod")
+	cmd.Env = append(os.Environ(), "GOOS=js", "GOARCH=wasm", "CGO_ENABLED=0", "GOWORK=off", "GOFLAGS=-mod=readonly")
 	return cmd.CombinedOutput()
 }
 

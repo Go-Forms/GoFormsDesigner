@@ -3,10 +3,7 @@ package main
 import (
 	"fmt"
 	"go/ast"
-	"go/parser"
 	"go/token"
-	"os"
-	"path/filepath"
 	"strings"
 	"unicode"
 )
@@ -16,10 +13,7 @@ import (
 // handler names from the control's name - any wired handler still called
 // `<old>_<Event>`.
 //
-// The handler rename spans a second file (the hand-written counterpart), so
-// it can't be expressed as an edit to the designer file. planRename returns
-// the designer-file edits and reports the handler renames it also performed
-// separately; applyOps calls renameHandlersInPairedFile for those.
+// planAction stages accompanying method edits in the same source batch.
 func planRename(r *parseResult, op Op) ([]edit, error) {
 	oldID := op.ID
 	newID := op.Value
@@ -41,67 +35,38 @@ func planRename(r *parseResult, op Op) ([]edit, error) {
 		return nil, fmt.Errorf("a radio group named %q already exists", newID)
 	}
 
-	recv := r.model.RecvVar
+	// Refactor designer selectors only when the base is this form.
+	if _, exists := findStructFieldIdent(r, newID); exists {
+		return nil, fmt.Errorf("a field named %q already exists", newID)
+	}
+	names := renamedHandlers(pc, oldID, newID)
+	names[oldID] = newID
 	var edits []edit
-
-	// 1. Every `<recv>.<old>` selector anywhere in the file. Matching on the
-	// receiver as well as the name is what keeps an unrelated local variable
-	// or another type's field of the same name from being renamed too.
-	ast.Inspect(r.file, func(n ast.Node) bool {
-		sel, ok := n.(*ast.SelectorExpr)
-		if !ok || sel.Sel.Name != oldID {
-			return true
+	for _, decl := range r.file.Decls {
+		fd, ok := decl.(*ast.FuncDecl)
+		if !ok || !receiverIs(fd, r.model.ReceiverType) {
+			continue
 		}
-		if id, ok := sel.X.(*ast.Ident); !ok || id.Name != recv {
-			return true
+		if err := checkRenameTarget(fd, names); err != nil {
+			return nil, err
 		}
-		edits = append(edits, edit{
-			offset(r.fset, sel.Sel.Pos()),
-			offset(r.fset, sel.Sel.End()),
-			newID,
-		})
-		return true
-	})
-
-	// 2. The struct field declaration itself, which is not a selector.
+		edits = receiverSelectors(fd, r.fset, names, edits)
+	}
 	fieldPos, ok := findStructFieldIdent(r, oldID)
 	if !ok {
 		return nil, fmt.Errorf("could not find the struct field for %q", oldID)
 	}
-	edits = append(edits, edit{
-		offset(r.fset, fieldPos.Pos()),
-		offset(r.fset, fieldPos.End()),
-		newID,
-	})
-
-	// 3. Handler references that follow the generated `<id>_<Event>` naming.
-	// Renaming the reference here and the method in the paired file keeps
-	// the pair consistent; a handler the developer named something else is
-	// deliberately left alone.
-	for event, handler := range pc.spec.Events {
-		if !strings.HasPrefix(handler, oldID+"_") {
-			continue
-		}
-		newHandler := newID + strings.TrimPrefix(handler, oldID)
-		ast.Inspect(r.file, func(n ast.Node) bool {
-			sel, ok := n.(*ast.SelectorExpr)
-			if !ok || sel.Sel.Name != handler {
-				return true
-			}
-			if id, ok := sel.X.(*ast.Ident); !ok || id.Name != recv {
-				return true
-			}
-			edits = append(edits, edit{
-				offset(r.fset, sel.Sel.Pos()),
-				offset(r.fset, sel.Sel.End()),
-				newHandler,
-			})
-			return true
-		})
-		_ = event
-	}
-
+	edits = append(edits, edit{offset(r.fset, fieldPos.Pos()), offset(r.fset, fieldPos.End()), newID})
 	return edits, nil
+}
+
+func checkRenameTarget(fd *ast.FuncDecl, names map[string]string) error {
+	for _, next := range names {
+		if fd.Name.Name == next {
+			return fmt.Errorf("a method named %q already exists", next)
+		}
+	}
+	return nil
 }
 
 // renamedHandlers lists the `<old>_<Event>` -> `<new>_<Event>` method
@@ -116,99 +81,52 @@ func renamedHandlers(pc *pcontrol, oldID, newID string) map[string]string {
 	return out
 }
 
-// renameInPairedFile carries a rename into the hand-written counterpart of a
-// designer file: the handler *methods* whose names the designer generated,
-// and every `<recv>.<oldID>` reference to the control itself.
-//
-// The references matter as much as the methods. A handler almost always uses
-// the control it belongs to - `mf.btnGreet.SetEnabled(false)` - and renaming
-// the field on one side of the pair while leaving the other pointing at the
-// old name is not a half-finished rename, it is a project that no longer
-// compiles.
-//
-// It is a no-op when the file doesn't exist or mentions none of this - a
-// control can perfectly well be renamed before any handler is wired.
-func renameInPairedFile(designerPath, receiverType, oldID, newID string, handlers map[string]string) error {
-	if len(handlers) == 0 && oldID == newID {
+// A field rename and all uses in receiver methods form a single undo step.
+// If handwritten code is dirty, FormHistory refuses the entire change.
+func (b sourceBatch) renameMethods(designerPath, receiverType, oldID, newID string, handlers map[string]string) error {
+	if oldID == newID {
 		return nil
 	}
-	dir := filepath.Dir(designerPath)
-	base := filepath.Base(designerPath)
-	paired := filepath.Join(dir, strings.TrimSuffix(base, "-designer.go")+".go")
-
-	src, err := os.ReadFile(paired)
-	if err != nil {
-		return nil // no counterpart file: nothing to rename
-	}
-	fset := token.NewFileSet()
-	f, err := parser.ParseFile(fset, paired, src, parser.ParseComments)
-	if err != nil {
-		return fmt.Errorf("parse %s: %w", paired, err)
-	}
-
-	var edits []edit
-	for _, decl := range f.Decls {
-		fd, ok := decl.(*ast.FuncDecl)
-		if !ok || fd.Recv == nil || len(fd.Recv.List) != 1 {
-			continue
-		}
-		se, ok := fd.Recv.List[0].Type.(*ast.StarExpr)
-		if !ok {
-			continue
-		}
-		if id, ok := se.X.(*ast.Ident); !ok || id.Name != receiverType {
-			continue
-		}
-
-		if newName, ok := handlers[fd.Name.Name]; ok {
-			edits = append(edits, edit{
-				fset.Position(fd.Name.Pos()).Offset,
-				fset.Position(fd.Name.End()).Offset,
-				newName,
-			})
-		}
-
-		// The receiver is named per method here, not once per file, so each
-		// body is searched for its own receiver rather than a global one.
-		// A method that discards its receiver (`func (*MainForm) f()`) cannot
-		// be referring to the field at all.
-		if oldID == newID || len(fd.Recv.List[0].Names) != 1 {
-			continue
-		}
-		recv := fd.Recv.List[0].Names[0].Name
-		if recv == "_" {
-			continue
-		}
-		ast.Inspect(fd.Body, func(n ast.Node) bool {
-			sel, ok := n.(*ast.SelectorExpr)
-			if !ok || sel.Sel.Name != oldID {
-				return true
-			}
-			if id, ok := sel.X.(*ast.Ident); !ok || id.Name != recv {
-				return true
-			}
-			edits = append(edits, edit{
-				fset.Position(sel.Sel.Pos()).Offset,
-				fset.Position(sel.Sel.End()).Offset,
-				newID,
-			})
-			return true
-		})
-	}
-	if len(edits) == 0 {
-		return nil
-	}
-
-	buf, err := spliceEdits(src, edits)
+	sources, err := b.formSources(designerPath, receiverType)
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(paired, buf, 0o644)
+	names := map[string]string{oldID: newID}
+	for old, next := range handlers {
+		names[old] = next
+	}
+	for _, src := range sources {
+		var edits []edit
+		for _, fd := range src.methods {
+			if err := checkRenameTarget(fd, names); err != nil {
+				return err
+			}
+			if name, ok := handlers[fd.Name.Name]; ok {
+				edits = append(edits, edit{offset(src.fset, fd.Name.Pos()), offset(src.fset, fd.Name.End()), name})
+			}
+			edits = receiverSelectors(fd, src.fset, names, edits)
+		}
+		if len(edits) == 0 {
+			continue
+		}
+		if src.generated {
+			return fmt.Errorf("cannot rename a member in generated file %s", src.file.File)
+		}
+		buf, err := spliceEdits([]byte(src.file.After), edits)
+		if err != nil {
+			return err
+		}
+		src.file.After = string(buf)
+	}
+	return nil
 }
 
 // validateGoIdent rejects names that wouldn't compile as a struct field, so
 // a bad rename is refused up front instead of corrupting the file.
 func validateGoIdent(name string) error {
+	if name == "_" {
+		return fmt.Errorf("a blank identifier cannot be used as a control name")
+	}
 	if name == "" {
 		return fmt.Errorf("the new name is empty")
 	}
@@ -269,7 +187,7 @@ var formMembers = map[string]bool{
 	"AutoScroll": true, "SetAutoScroll": true,
 
 	// Form's own.
-	"Show": true, "ShowDialog": true, "Hide": true, "Close": true,
+	"Form": true, "initializeComponent": true, "Show": true, "ShowDialog": true, "Hide": true, "Close": true,
 	"CloseWithResult": true, "DialogResult": true, "CenterOnScreen": true,
 	"ClientSize": true, "SetClientSize": true, "SetFixedSize": true,
 	"SetIcon": true, "SetMainMenu": true, "Text": true, "SetText": true,

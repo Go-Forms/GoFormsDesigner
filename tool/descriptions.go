@@ -12,16 +12,19 @@ package main
 // own overrides the entry in typeDescriptions.
 
 var propDescriptions = map[string]string{
-	"anchor":    "The edges of the container this control keeps its distance to when the container is resized.",
-	"dock":      "Which edge of the container the control is glued to, filling it along that edge; Fill takes what the docked siblings leave.",
-	"tabIndex":  "The order the Tab key visits the controls in. Lower numbers come first.",
-	"tabStop":   "Whether the Tab key stops on this control.",
-	"visible":   "Whether the control is shown. A hidden control is still drawn in the designer, faded, so it can be selected.",
-	"enabled":   "Whether the control responds to the user. A disabled control is drawn greyed out.",
-	"foreColor": "The color of the control's text. Only controls that draw their own text (Label, GroupBox's caption) can show it; the rest keep the theme's.",
-	"backColor": "The color behind the control's content. Panels and layout panels paint it; Fyne's own widgets keep the theme's.",
-	"font":      "The family, size and style of the control's text. Applied by the controls that draw their own text (Label, GroupBox's caption).",
-	"padding":   "The inset inside the control that its children are laid out in: one number for every side, or left, top, right, bottom.",
+	"acceptButton": "Button activated by Enter in a single-line text box or on the form. A focused button takes precedence.",
+	"cancelButton": "Button activated by Escape. Its Click handler decides whether to close the form.",
+	"keyPreview":   "Let the form receive keys before the focused control. Set e.Handled in PreviewKeyDown or PreviewKeyPress to consume a key.",
+	"anchor":       "The edges of the container this control keeps its distance to when the container is resized.",
+	"dock":         "Which edge of the container the control is glued to, filling it along that edge; Fill takes what the docked siblings leave.",
+	"tabIndex":     "The order the Tab key visits the controls in. Lower numbers come first.",
+	"tabStop":      "Whether the Tab key stops on this control.",
+	"visible":      "Whether the control is shown. A hidden control is still drawn in the designer, faded, so it can be selected.",
+	"enabled":      "Whether the control responds to the user. A disabled control is drawn greyed out.",
+	"foreColor":    "The color of the control's text. Only controls that draw their own text (Label, GroupBox's caption) can show it; the rest keep the theme's.",
+	"backColor":    "The color behind the control's content. Panels and layout panels paint it; Fyne's own widgets keep the theme's.",
+	"font":         "The family, size and style of the control's text. Applied by the controls that draw their own text (Label, GroupBox's caption).",
+	"padding":      "The inset inside the control that its children are laid out in: one number for every side, or left, top, right, bottom.",
 
 	"text":                  "The text the control shows.",
 	"placeholder":           "The hint shown in the box while it is empty.",
@@ -58,7 +61,7 @@ var propDescriptions = map[string]string{
 	"allowUserToDeleteRows": "Whether the Delete key removes the selected row (the record, on a bound grid). UserDeletingRow can keep it.",
 	"image":                 "The picture shown, copied into the form's folder and embedded in the binary with go:embed, so it travels with the program.",
 	"icon":                  "The window's icon, embedded in the binary with go:embed.",
-	"fixedSize":             "Whether the user can resize the window.",
+	"fixedSize":             "Prevents the user from resizing the window.",
 	"autoScroll":            "Whether the form scrolls when its controls do not fit in it.",
 	"centerOnScreen":        "Whether the window opens in the middle of the screen.",
 }
@@ -70,6 +73,10 @@ var typeDescriptions = map[string]map[string]string{
 }
 
 var eventDescriptions = map[string]string{
+	"ItemChanged":          "A field was updated. Check e.Row and e.Member to identify it.",
+	"DataError":            "A binding could not write a value. Check e.Value and e.Err.",
+	"PreviewKeyDown":       "With KeyPreview on, inspect e.KeyCode and set e.Handled to prevent further processing.",
+	"PreviewKeyPress":      "With KeyPreview on, inspect e.KeyChar and set e.Handled to reject a character. Validate pasted text separately.",
 	"Click":                "The control was clicked.",
 	"DoubleClick":          "The control was double-clicked.",
 	"MouseDown":            "A mouse button was pressed over the control.",

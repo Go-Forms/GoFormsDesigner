@@ -12,6 +12,7 @@ import * as cp from 'child_process';
 import * as fs from 'fs';
 import * as path from 'path';
 import * as vscode from 'vscode';
+import { tr } from './i18n';
 import { goEnv, readProject, runInProjectTerminal } from './build';
 import { findGo } from './goTool';
 
@@ -46,7 +47,9 @@ interface UpdateItem extends vscode.QuickPickItem {
  * the developer's to move). */
 export function requiresFramework(goMod: string): boolean {
 	const requires = new RegExp(`^\\s*(require\\s+)?${escape(FRAMEWORK)}\\s+v\\S+`, 'm').test(goMod);
-	const replaced = new RegExp(`^\\s*(replace\\s+)?${escape(FRAMEWORK)}(\\s+v\\S+)?\\s*=>\\s*\\.{0,2}[/\\\\]`, 'm').test(goMod);
+	// Leave any explicit replacement intact, including a quoted path with
+	// spaces or a Windows drive letter. Upgrading it is a separate choice.
+	const replaced = new RegExp(`^\\s*(replace\\s+)?${escape(FRAMEWORK)}(\\s+v\\S+)?\\s*=>`, 'm').test(goMod);
 	return requires && !replaced;
 }
 
@@ -118,7 +121,7 @@ async function frameworkProjects(): Promise<string[]> {
 async function checkForUpdates(context: vscode.ExtensionContext, quiet: boolean): Promise<void> {
 	if (vscode.workspace.getConfiguration('goforms').get<boolean>('build.offline')) {
 		if (!quiet) {
-			vscode.window.showInformationMessage('GoForms: goforms.build.offline is on, so nothing was checked - turn it off to look for updates.');
+			vscode.window.showInformationMessage(tr('Действует автономный режим. Чтобы проверить обновления, отключите goforms.build.offline.', 'GoForms: goforms.build.offline is on, so nothing was checked - turn it off to look for updates.'));
 		}
 		return;
 	}
@@ -134,7 +137,7 @@ async function checkForUpdates(context: vscode.ExtensionContext, quiet: boolean)
 	const items: UpdateItem[] = [];
 	const problems: string[] = [];
 	await vscode.window.withProgress(
-		{ location: vscode.ProgressLocation.Window, title: 'GoForms: checking for updates' },
+		{ location: vscode.ProgressLocation.Window, title: tr('GoForms · Проверка обновлений', 'GoForms: checking for updates') },
 		async () => {
 			for (const root of await frameworkProjects()) {
 				try {
@@ -143,13 +146,13 @@ async function checkForUpdates(context: vscode.ExtensionContext, quiet: boolean)
 					const project = readProject(root);
 					items.push({
 						label: `GoForms ${up.latest}`,
-						description: `${project.name}: now ${up.current}`,
-						detail: `go get ${FRAMEWORK}@${up.latest}, then go mod tidy`,
+						description: tr(`${project.name} · установлена версия ${up.current}`, `${project.name}: now ${up.current}`),
+						detail: tr(`go get ${FRAMEWORK}@${up.latest}, затем go mod tidy`, `go get ${FRAMEWORK}@${up.latest}, then go mod tidy`),
 						picked: true,
 						apply: () =>
-							runInProjectTerminal(project, `Update GoForms to ${up.latest}`, [
-								{ label: 'Updating the framework', cmd: go, args: ['get', `${FRAMEWORK}@${up.latest}`], cwd: root, env: goEnv() },
-								{ label: 'Tidying go.mod', cmd: go, args: ['mod', 'tidy'], cwd: root, env: goEnv() },
+							runInProjectTerminal(project, tr(`Обновление GoForms до ${up.latest}`, `Update GoForms to ${up.latest}`), [
+								{ label: tr('Обновление библиотеки', 'Updating the framework'), cmd: go, args: ['get', `${FRAMEWORK}@${up.latest}`], cwd: root, env: goEnv() },
+								{ label: tr('Обновление зависимостей в go.mod', 'Tidying go.mod'), cmd: go, args: ['mod', 'tidy'], cwd: root, env: goEnv() },
 							]),
 					});
 				} catch (err) {
@@ -163,28 +166,30 @@ async function checkForUpdates(context: vscode.ExtensionContext, quiet: boolean)
 					const command = `go install golang.org/dl/${latest}@latest && ${latest} download`;
 					items.push({
 						label: `Go ${latest}`,
-						description: `now ${current}`,
-						detail: 'Types the install command into a terminal, for you to check and run',
+						description: tr(`установлена версия ${current}`, `now ${current}`),
+						detail: tr('Подготовить команду в терминале. Проверьте её и нажмите Enter', 'Types the install command into a terminal, for you to check and run'),
 						picked: false,
 						apply: async () => {
-							const t = vscode.window.createTerminal({ name: 'GoForms: Go update' });
+							const t = vscode.window.createTerminal({ name: tr('GoForms · Обновление Go', 'GoForms: Go update') });
 							t.show();
 							t.sendText(command, false);
 						},
 					});
 				}
 			} catch (err) {
-				problems.push(`Go toolchain: ${err instanceof Error ? err.message : String(err)}`);
+				problems.push(tr(`Не удалось проверить версию Go. ${err instanceof Error ? err.message : String(err)}`, `Go toolchain: ${err instanceof Error ? err.message : String(err)}`));
 			}
 		}
 	);
 
 	if (!items.length) {
 		if (!quiet) {
-			const extra = problems.length ? ` (could not check: ${problems.join('; ')})` : '';
+			const message = problems.length
+				? tr('Не удалось проверить все обновления. ', 'Some checks failed. ') + problems.join(' · ')
+				: tr('Доступных обновлений Go и GoForms нет.', 'No Go or GoForms updates found.');
 			const pick = await vscode.window.showInformationMessage(
-				`GoForms: the framework and Go are up to date${extra}.`,
-				'Check the extension too'
+				message,
+				tr('Проверить обновления расширения', 'Check the extension too')
 			);
 			if (pick) await vscode.commands.executeCommand('workbench.extensions.action.checkForUpdates');
 		}
@@ -192,20 +197,20 @@ async function checkForUpdates(context: vscode.ExtensionContext, quiet: boolean)
 	}
 	if (quiet) {
 		const pick = await vscode.window.showInformationMessage(
-			`GoForms: ${items.map((i) => i.label).join(', ')} available.`,
-			'Show Updates'
+			tr(`Доступны обновления — ${items.map(i => i.label).join(', ')}.`, `GoForms: ${items.map((i) => i.label).join(', ')} available.`),
+			tr('Показать обновления', 'Show Updates')
 		);
 		if (!pick) return;
 	}
 	items.push({
-		label: 'GoForms Designer extension',
-		description: 'ask VS Code to check the marketplace',
+		label: tr('Расширение GoForms Designer', 'GoForms Designer extension'),
+		description: tr('Проверить обновления в Marketplace', 'ask VS Code to check the marketplace'),
 		picked: false,
 		apply: () => vscode.commands.executeCommand('workbench.extensions.action.checkForUpdates'),
 	});
 	const chosen = await vscode.window.showQuickPick(items, {
-		title: 'GoForms: Check for Updates',
-		placeHolder: 'Tick what to update',
+		title: tr('GoForms · Проверка обновлений', 'GoForms: Check for Updates'),
+		placeHolder: tr('Отметьте, что хотите обновить', 'Tick what to update'),
 		canPickMany: true,
 	});
 	for (const item of chosen ?? []) {

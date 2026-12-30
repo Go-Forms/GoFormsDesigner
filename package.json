@@ -2,7 +2,7 @@
   "name": "goforms-designer",
   "displayName": "GoForms Designer",
   "description": "%ext.description%",
-  "version": "0.13.0",
+  "version": "0.14.0",
   "publisher": "goforms",
   "license": "MIT",
   "icon": "media/icon.png",
@@ -71,6 +71,26 @@
       {
         "command": "goforms.createProject",
         "title": "%cmd.createProject.title%",
+        "category": "GoForms"
+      },
+      {
+        "command": "goforms.quickStart",
+        "title": "%cmd.quickStart.title%",
+        "category": "GoForms"
+      },
+      {
+        "command": "goforms.chooseLanguage",
+        "title": "%cmd.chooseLanguage.title%",
+        "category": "GoForms"
+      },
+      {
+        "command": "goforms.openHelp",
+        "title": "%cmd.openHelp.title%",
+        "category": "GoForms"
+      },
+      {
+        "command": "goforms.prepareProject",
+        "title": "%cmd.prepareProject.title%",
         "category": "GoForms"
       },
       {
@@ -401,6 +421,19 @@
     "configuration": {
       "title": "%config.title%",
       "properties": {
+        "goforms.language": {
+          "type": "string",
+          "enum": [
+            "ru",
+            "en"
+          ],
+          "default": "ru",
+          "enumDescriptions": [
+            "Русский",
+            "English"
+          ],
+          "description": "%config.language.description%"
+        },
         "goforms.goPath": {
           "type": "string",
           "default": "",
@@ -496,7 +529,8 @@
               "altText": "The layout of a new GoForms project"
             },
             "completionEvents": [
-              "onCommand:goforms.createProject"
+              "onCommand:goforms.createProject",
+              "onCommand:goforms.quickStart"
             ]
           },
           {
@@ -533,7 +567,8 @@
             },
             "completionEvents": [
               "onCommand:goforms.run",
-              "onCommand:goforms.runDesktop"
+              "onCommand:goforms.runDesktop",
+              "onCommand:goforms.runWasm"
             ]
           }
         ]
@@ -544,14 +579,27 @@
     "vscode:prepublish": "npm run build",
     "build": "esbuild src/extension.ts --bundle --outfile=dist/extension.js --external:vscode --format=cjs --platform=node --target=node18",
     "watch": "npm run build -- --watch",
-    "package": "vsce package",
-    "test": "node --test"
+    "package": "vsce package --no-dependencies",
+    "check:package": "node scripts/check-package.cjs",
+    "test": "node --test",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "benchmark": "node scripts/benchmark.cjs",
+    "test:templates": "node scripts/check-templates.cjs",
+    "verify:all": "node scripts/verify-all.cjs",
+    "docs": "node scripts/generate-reference.cjs",
+    "check:docs": "node scripts/generate-reference.cjs --check"
   },
   "devDependencies": {
     "@types/node": "^20.0.0",
-    "@types/vscode": "^1.85.0",
-    "esbuild": "^0.20.0",
+    "@types/vscode": "1.85.0",
+    "@vscode/vsce": "4.1.1",
+    "esbuild": "0.28.2",
     "typescript": "^5.4.0",
-    "@vscode/vsce": "^2.24.0"
+    "yauzl": "3.4.0"
+  },
+  "overrides": {
+    "@vscode/vsce": {
+      "minimatch": "11.0.31"
+    }
   }
 }

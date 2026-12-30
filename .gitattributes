@@ -8,6 +8,7 @@
 test/*.json -text
 
 *.png binary
+*.jpg binary
 *.ico binary
 *.vsix binary
 *.exe binary

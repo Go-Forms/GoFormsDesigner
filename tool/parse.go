@@ -294,6 +294,10 @@ func parseFile(path string) (*parseResult, error) {
 	if err != nil {
 		return nil, fmt.Errorf("read %s: %w", path, err)
 	}
+	return parseSource(path, src)
+}
+
+func parseSource(path string, src []byte) (*parseResult, error) {
 	fset := token.NewFileSet()
 	f, err := parser.ParseFile(fset, path, src, parser.ParseComments)
 	if err != nil {
@@ -1045,12 +1049,23 @@ func (r *parseResult) visitExprStmt(s *ast.ExprStmt, recvVar string) {
 	// here swallows it before the case below ever sees it.
 	case len(parts) == 2 && len(call.Args) == 1 && formDesc.Setters[parts[1]] != "":
 		prop := formDesc.Setters[parts[1]]
-		if v, ok := readPropValue(call.Args[0], kindOf(formDesc, prop)); ok {
+		kind := kindOf(formDesc, prop)
+		arg := call.Args[0]
+		chain, selector := selChain(arg)
+		local := refKind(kind) == "" || (selector && len(chain) == 2 && chain[0] == recvVar)
+		if v, ok := readPropValue(arg, kind); ok && local {
 			r.model.FormProps[prop] = v
-			r.form.singleArgs[prop] = call.Args[0]
+			r.form.singleArgs[prop] = arg
+		} else {
+			delete(r.form.singleArgs, prop)
+			delete(r.model.FormProps, prop)
 		}
 		r.form.setterStmts[prop] = ByteRangeTok{Start: s.Pos(), End: s.End()}
-		r.form.anchor = maxPos(r.form.anchor, s.End())
+		// Button references belong after construction. They must not move
+		// ordinary form properties below the control declarations.
+		if refKind(kind) == "" {
+			r.form.anchor = maxPos(r.form.anchor, s.End())
+		}
 
 	// mf.Load.Handle(mf.MainForm_Load) - the Form's own events. A control's
 	// is one selector longer and is handled below.

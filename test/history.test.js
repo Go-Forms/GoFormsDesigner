@@ -1,11 +1,3 @@
-// The designer's undo restores the whole form, not just its designer file.
-//
-// A rename rewrites the hand-written half too, and wiring an event writes a
-// stub into it; undoing only -designer.go after either left the code naming
-// something the designer file no longer had. These check the snapshot and
-// the restore the designer's history is built on.
-//
-// Run with: node --test test/
 const assert = require('node:assert');
 const { test } = require('node:test');
 const fs = require('node:fs');
@@ -34,54 +26,92 @@ function load(entry) {
 	return mod.exports;
 }
 
-const P = load('designerEditorProvider.ts');
+const { FormHistory } = load('history.ts');
 
-function form() {
+function form(t, dirty) {
 	const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gf-history-'));
+	t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
 	const designer = path.join(dir, 'MainForm-designer.go');
-	fs.writeFileSync(designer, 'designer v1');
-	fs.writeFileSync(path.join(dir, 'MainForm.go'), 'code v1');
-	fs.writeFileSync(path.join(dir, 'helpers.go'), 'helpers v1');
-	fs.writeFileSync(path.join(dir, 'MainForm_test.go'), 'test v1');
-	return { dir, designer };
+	const code = path.join(dir, 'MainForm.go');
+	const helper = path.join(dir, 'helpers.go');
+	fs.writeFileSync(designer, 'x=10');
+	fs.writeFileSync(helper, 'first');
+	return { history: new FormHistory(dirty), code, helper, designer };
 }
 
-test('a snapshot holds the designer file and the code beside it', () => {
-	const { dir, designer } = form();
-	const snap = P.snapshotForm(designer);
-	assert.equal(snap.get(designer), 'designer v1');
-	assert.equal(snap.get(path.join(dir, 'MainForm.go')), 'code v1');
-	assert.equal(snap.get(path.join(dir, 'helpers.go')), 'helpers v1');
-	assert.ok(!snap.has(path.join(dir, 'MainForm_test.go')), 'tests are not the tool\'s to write');
+const read = p => fs.readFileSync(p, 'utf8');
+const move = (file, before = 'x=10', after = 'x=11') => ({ file, before, after });
+
+test('undo of a one pixel move preserves later edits to code and to helpers', t => {
+	const { history, designer, code, helper } = form(t);
+	fs.writeFileSync(code, 'first');
+	history.commit([move(designer)]);
+	fs.writeFileSync(code, 'manual edit');
+	fs.writeFileSync(helper, 'another manual edit');
+	history.step(true);
+	assert.equal(read(designer), 'x=10');
+	history.step(false);
+	assert.equal(read(designer), 'x=11');
+	assert.equal(read(code), 'manual edit');
+	assert.equal(read(helper), 'another manual edit');
 });
 
-test('restoring puts back both halves of a rename', () => {
-	const { dir, designer } = form();
-	const snap = P.snapshotForm(designer);
-	fs.writeFileSync(designer, 'designer v2');
-	fs.writeFileSync(path.join(dir, 'MainForm.go'), 'code v2');
-	P.restoreForm(snap);
-	assert.equal(fs.readFileSync(designer, 'utf8'), 'designer v1');
-	assert.equal(fs.readFileSync(path.join(dir, 'MainForm.go'), 'utf8'), 'code v1');
+test('one step restores both halves of a rename', t => {
+	const { history, designer, code } = form(t);
+	fs.writeFileSync(code, 'form.save');
+	history.commit([move(designer), move(code, 'form.save', 'form.submit')]);
+	history.step(true);
+	assert.deepEqual([read(designer), read(code)], ['x=10', 'form.save']);
+	history.step(false);
+	assert.deepEqual([read(designer), read(code)], ['x=11', 'form.submit']);
 });
 
-test('a code file the edit created is removed again', () => {
-	const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gf-history-'));
-	const designer = path.join(dir, 'MainForm-designer.go');
-	fs.writeFileSync(designer, 'designer v1');
-	const snap = P.snapshotForm(designer);
-	assert.equal(snap.get(path.join(dir, 'MainForm.go')), null, 'the paired file is recorded as absent');
-	fs.writeFileSync(path.join(dir, 'MainForm.go'), 'a stub');
-	P.restoreForm(snap);
-	assert.ok(!fs.existsSync(path.join(dir, 'MainForm.go')));
+test('undo and redo of a new method remove and restore only the original stub', t => {
+	const { history, designer, code } = form(t);
+	history.commit([move(designer), move(code, null, 'stub')]);
+	history.step(true);
+	assert.ok(!fs.existsSync(code));
+	history.step(false);
+	assert.equal(read(code), 'stub');
+	fs.writeFileSync(code, 'real code');
+	assert.throws(() => history.step(true), /MainForm\.go/);
+	assert.deepEqual([read(designer), read(code)], ['x=11', 'real code']);
+	assert.deepEqual(history.state, { canUndo: true, canRedo: false });
 });
 
-test('a redo snapshot also covers a file the undone edit created', () => {
-	const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gf-history-'));
-	const designer = path.join(dir, 'MainForm-designer.go');
-	fs.writeFileSync(designer, 'designer v1');
-	const before = P.snapshotForm(designer);
-	fs.writeFileSync(path.join(dir, 'Extra.go'), 'created');
-	const after = P.snapshotForm(designer, before);
-	assert.equal(after.get(path.join(dir, 'Extra.go')), 'created');
+test('dirty buffers prevent partial commits and do not consume history', t => {
+	let dirty;
+	const { history, designer, code } = form(t, name => name === dirty);
+	dirty = code;
+	assert.throws(() => history.commit([move(designer), move(code, null, 'stub')]), /MainForm\.go/);
+	assert.equal(history.state.canUndo, false);
+	history.commit([move(designer)]);
+	dirty = designer;
+	assert.throws(() => history.step(true), /MainForm-designer/);
+	assert.equal(read(designer), 'x=11');
+	dirty = undefined;
+	history.step(true);
+	assert.equal(read(designer), 'x=10');
+});
+
+test('a stale plan cannot overwrite an external save, including during redo', t => {
+	const { history, designer } = form(t);
+	history.commit([move(designer)]);
+	history.step(true);
+	fs.writeFileSync(designer, 'external');
+	assert.throws(() => history.commit([move(designer)]));
+	assert.throws(() => history.step(false));
+	assert.equal(read(designer), 'external');
+	assert.equal(history.state.canRedo, true);
+});
+
+test('holding an arrow makes one undo step, a new change invalidates redo', t => {
+	const { history, designer } = form(t);
+	for (let x = 10; x < 42; x++) history.commit([move(designer, 'x=' + x, 'x=' + (x+1))], 'key-1');
+	assert.equal(read(designer), 'x=42');
+	history.step(true);
+	assert.equal(read(designer), 'x=10');
+	assert.equal(history.state.canUndo, false);
+	history.commit([move(designer)]);
+	assert.equal(history.state.canRedo, false);
 });

@@ -68,3 +68,10 @@ test('Go versions compare as numbers', () => {
 	assert.ok(U.compareGo('go1.25', 'go1.25.0') === 0);
 	assert.ok(U.compareGo('go1.24.7', 'go1.25') < 0);
 });
+
+test('quoted, block and Windows replace paths stay on the selected checkout', () => {
+	const mod = 'module app\nrequire github.com/Go-Forms/GoForms v0.4.0\n';
+	for (const loc of ['"../Моя папка/GoForms"', 'C:/libs/GoForms', '/home/dev/forms']) {
+		assert.equal(U.requiresFramework(mod + 'replace (\n\tgithub.com/Go-Forms/GoForms => ' + loc + '\n)\n'), false);
+	}
+});

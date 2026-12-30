@@ -6,11 +6,14 @@
 testlib/**
 out/**
 src/**
+scripts/**
+package-lock.json
+.gitattributes
+.vscodeignore
+node_modules/**
 *.ts
 !dist/**
 tsconfig.json
-node_modules/**
-!node_modules/**/LICENSE*
 **/*.map
 **/.eslintrc*
 **/tsconfig.json
@@ -29,10 +32,8 @@ tool/*.exe
 tool/goformsdesigner
 tool/goformsdesigner.exe
 
-# The listing's screenshots are served from the repository over https -
-# the Marketplace does not resolve relative image paths - so they only need
-# to be committed, not packaged.
-images/**
+# The offline guides use the new JPEG screenshots.
+images/*.png
 
 # Development notes: the listing shows README.md, and nothing else needs
 # to ship with the extension.

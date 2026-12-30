@@ -12,13 +12,15 @@
 // - the case where it is most wanted is exactly the case where nothing has
 // asked the extension to wake up.
 import * as vscode from 'vscode';
+import { tr } from './i18n';
 import { buildFor, resolveProject, Target } from './build';
 
 export function registerStatus(context: vscode.ExtensionContext): void {
 	const item = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 100);
 	item.command = 'goforms.run';
 	item.text = '$(play) GoForms';
-	item.tooltip = 'Build and run this GoForms project - pick desktop, browser or Android';
+	const updateLanguage = () => { item.tooltip = tr('Собрать и запустить приложение на компьютере, в браузере или на Android', 'Build and run this GoForms project - pick desktop, browser or Android'); };
+	updateLanguage();
 
 	const refresh = async () => {
 		const found = await hasGoProject();
@@ -40,6 +42,7 @@ export function registerStatus(context: vscode.ExtensionContext): void {
 		item,
 		watcher,
 		vscode.workspace.onDidChangeWorkspaceFolders(refresh),
+		vscode.workspace.onDidChangeConfiguration(e => { if (e.affectsConfiguration('goforms.language')) updateLanguage(); }),
 		vscode.commands.registerCommand('goforms.run', () => run(context))
 	);
 
@@ -66,21 +69,21 @@ async function run(context: vscode.ExtensionContext): Promise<void> {
 	}
 	const pick = await vscode.window.showQuickPick(
 		[
-			{ label: '$(device-desktop) Desktop', description: 'go run . - the fastest way to see the form', target: 'desktop' as Target },
-			{ label: '$(globe) Browser', description: 'WebAssembly build, served locally and opened', target: 'wasm' as Target },
-			{ label: '$(device-mobile) Android', description: 'package an APK (needs the NDK) and offer to install it', target: 'android' as Target },
+			{ label: tr('$(device-desktop) Компьютер', '$(device-desktop) Desktop'), description: tr('Открыть форму в отдельном окне', 'Open the form in a separate window'), target: 'desktop' as Target },
+			{ label: tr('$(globe) Браузер', '$(globe) Browser'), description: tr('Собрать WebAssembly и открыть с локального сервера', 'WebAssembly build, served locally and opened'), target: 'wasm' as Target },
+			{ label: '$(device-mobile) Android', description: tr('Собрать APK и предложить установку. Нужен NDK', 'package an APK (needs the NDK) and offer to install it'), target: 'android' as Target },
 		],
-		{ title: `GoForms: run ${project.name} on...` }
+		{ title: tr(`Где запустить ${project.name}?`, `GoForms: run ${project.name} on...`) }
 	);
 	if (!pick) {
 		return;
 	}
 	if (pick.target === 'desktop') {
-		await vscode.commands.executeCommand('goforms.runDesktop');
+		await vscode.commands.executeCommand('goforms.runDesktop', vscode.Uri.file(project.root));
 		return;
 	}
 	if (pick.target === 'wasm') {
-		await vscode.commands.executeCommand('goforms.runWasm');
+		await vscode.commands.executeCommand('goforms.runWasm', vscode.Uri.file(project.root));
 		return;
 	}
 	await buildFor(context, project, pick.target);

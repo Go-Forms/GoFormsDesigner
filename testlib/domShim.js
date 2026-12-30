@@ -143,8 +143,14 @@ class Element {
 		return name in this.attributes ? this.attributes[name] : null;
 	}
 	setSelectionRange() {}
-	focus() {}
-	blur() {}
+	focus() { document.activeElement = this; }
+	blur() { if (document.activeElement === this) document.activeElement = null; }
+	click() { if (!this.disabled) this.dispatch('click', { detail: 0 }); }
+	select() { this.focus(); }
+	showModal() { this.open = true; }
+	close() { this.open = false; this.dispatch('close'); }
+	setPointerCapture() {}
+	contains(child) { return child === this || this.descendants.includes(child); }
 
 	addEventListener(type, fn) {
 		(this.listeners[type] = this.listeners[type] || []).push(fn);
@@ -156,7 +162,7 @@ class Element {
 	}
 	/** dispatch runs the listeners registered for a type, as a click would. */
 	dispatch(type, event) {
-		const e = Object.assign({ target: this, preventDefault() {}, stopPropagation() {} }, event);
+		const e = Object.assign({ type, target: this, preventDefault() {}, stopPropagation() {} }, event);
 		for (const fn of (this.listeners[type] || []).slice()) fn(e);
 	}
 	/** listenerCount is how the tests catch handlers piling up. */
@@ -181,6 +187,8 @@ class Element {
 		if (tag) return this.tagName === tag[1].toUpperCase();
 		const cls = sel.match(/^\.([A-Za-z0-9_-]+)$/);
 		if (cls) return this.classList.contains(cls[1]);
+		if (sel === '[data-prop]') return this.dataset.prop !== undefined;
+		if (sel.startsWith('[id=')) return this.id === sel.slice(5, -2);
 		const attr = sel.match(/^\[data-([A-Za-z0-9-]+)="([^"]*)"\]$/);
 		if (attr) return this.dataset[camel(attr[1])] === attr[2];
 		const tagCls = sel.match(/^([a-zA-Z]+)\.([A-Za-z0-9_-]+)$/);
@@ -223,7 +231,8 @@ function camel(s) {
  * install puts a fresh document/window on globalThis and returns handles the
  * tests use. html is a list of ids to create as the page skeleton.
  */
-function install() {
+function install(lang = 'en') {
+	for (const name of ['ui', 'translations', 'toolbox', 'workbench']) require('../media/' + name + '.js');
 	const root = new Element('body');
 	const byId = new Map();
 
@@ -242,6 +251,8 @@ function install() {
 	const docListeners = {};
 	const document = {
 		body: root,
+		documentElement: { lang },
+		createElementNS: (_, tag) => new Element(tag),
 		createElement: (tag) => new Element(tag),
 		getElementById: findById,
 		querySelector: (sel) => root.querySelector(sel),
@@ -275,58 +286,7 @@ function install() {
 	add(themeApp, 'preview');
 
 	// The same skeleton designerEditorProvider.ts writes into the webview.
-	const app = add(root, 'app');
-	const main = add(app, 'main');
-	const canvasWrap = add(main, 'canvas-wrap');
-	const canvasToolbar = add(canvasWrap, 'canvas-toolbar');
-	const zoomSelect = new Element('select');
-	zoomSelect.id = 'zoom-select';
-	for (const v of ['0.5', '0.75', '1', '1.25', '1.5', '2', 'fit']) {
-		const opt = new Element('option');
-		opt.value = v;
-		zoomSelect.appendChild(opt);
-	}
-	zoomSelect.value = '1';
-	canvasToolbar.appendChild(zoomSelect);
-	byId.set('zoom-select', zoomSelect);
-	for (const id of ['lock-toggle', 'taborder-toggle']) {
-		const b = new Element('button');
-		b.id = id;
-		b.className = 'canvas-tool';
-		canvasToolbar.appendChild(b);
-		byId.set(id, b);
-	}
-	add(canvasWrap, 'canvas-scroll');
-	const tray = add(canvasWrap, 'component-tray');
-	tray.hidden = true;
-	add(tray, 'component-tray-label');
-	add(tray, 'component-tray-items');
-	const side = add(main, 'side-panel');
-	const tabs = add(side, 'side-tabs');
-
-	const controlsTab = new Element('button');
-	controlsTab.className = 'side-tab';
-	controlsTab.dataset.tab = 'controls';
-	tabs.appendChild(controlsTab);
-
-	const propsTab = new Element('button');
-	propsTab.className = 'side-tab active';
-	propsTab.dataset.tab = 'properties';
-	tabs.appendChild(propsTab);
-
-	const outlineTab = new Element('button');
-	outlineTab.className = 'side-tab';
-	outlineTab.dataset.tab = 'outline';
-	tabs.appendChild(outlineTab);
-
-	const controlsPanel = add(side, 'controls-panel', 'side-body');
-	controlsPanel.hidden = true;
-	add(side, 'properties-panel', 'side-body');
-	const outlinePanel = add(side, 'outline-panel', 'side-body');
-	outlinePanel.hidden = true;
-	add(side, 'prop-help');
-	add(app, 'toast-stack');
-
+	add(root, 'app');
 	const posted = [];
 	const windowListeners = {};
 
@@ -337,14 +297,14 @@ function install() {
 		},
 	};
 	globalThis.getComputedStyle = () => ({ fontFamily: 'sans-serif' });
-	globalThis.acquireVsCodeApi = () => ({ postMessage: (m) => posted.push(m) });
+	let state = {};
+	globalThis.acquireVsCodeApi = () => ({ postMessage: (m) => posted.push(m), getState: () => state, setState: next => { state = next; } });
 	globalThis.setTimeout = globalThis.setTimeout || (() => 0);
 
 	return {
 		document,
 		byId,
 		posted,
-		tabs: { controls: controlsTab, properties: propsTab, outline: outlineTab },
 		/** send delivers a message as the extension host would. */
 		send(msg) {
 			for (const fn of windowListeners.message || []) fn({ data: msg });

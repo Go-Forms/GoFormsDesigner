@@ -117,25 +117,25 @@ test('selecting a control fills the properties panel', () => {
 	assert.match(text, /Delete btn1/, 'delete button missing');
 });
 
-test('selecting a control switches to the Properties tab', () => {
+test('toolbox, inspector and document outline stay visible together', () => {
 	const dom = boot([button('btn1')]);
-	dom.tabs.controls.dispatch('click');
-	assert.equal(dom.el('properties-panel').hidden, true, 'properties should be hidden on the Controls tab');
-
 	clickControl(dom, 'btn1');
-	assert.equal(dom.el('properties-panel').hidden, false, 'clicking a control should reveal Properties');
-	assert.equal(dom.el('controls-panel').hidden, true);
+	for (const id of ['toolbox', 'controls-panel', 'side-panel', 'properties-panel', 'outline-panel']) {
+		assert.equal(dom.el(id).hidden, false, id);
+	}
+	assert.equal(dom.el('object-select').value, 'btn1');
+	assert.equal(dom.el('side-tabs'), null);
 });
 
-test('the tabs switch both ways', () => {
+test('each tool window can be collapsed independently', () => {
 	const dom = boot([button('btn1')]);
-	dom.tabs.controls.dispatch('click');
-	assert.equal(dom.el('controls-panel').hidden, false);
-	assert.equal(dom.el('properties-panel').hidden, true);
-
-	dom.tabs.properties.dispatch('click');
-	assert.equal(dom.el('controls-panel').hidden, true);
-	assert.equal(dom.el('properties-panel').hidden, false);
+	for (const [toggle, pane] of [['toggle-tools', 'toolbox'], ['toggle-side', 'side-panel'], ['toggle-outline', 'outline-panel']]) {
+		dom.el(toggle).click();
+		assert.equal(dom.el(pane).hidden, true);
+		assert.equal(dom.el('canvas-wrap').hidden, false);
+		dom.el(toggle).click();
+		assert.equal(dom.el(pane).hidden, false);
+	}
 });
 
 test('the panel survives a model refresh, keeping the selection', () => {

@@ -34,4 +34,5 @@ func (af *AboutForm) initializeComponent() {
 	af.btnOK.SetBounds(220, 110, 80, 30)
 	af.btnOK.Click.Handle(af.btnOK_Click)
 	af.AddControl(af.btnOK)
+	af.SetAcceptButton(af.btnOK)
 }

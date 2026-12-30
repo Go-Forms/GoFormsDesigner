@@ -1,160 +1,80 @@
 # Developing GoForms Designer
 
-Everything here is for working on the extension itself. What it does for the
-people who install it is in README.md.
+Read the [user guide and control reference](docs/designer.md) or [русское руководство](docs/designer.ru.md) to try the product.
 
-## How it is put together
+## Build and test both repositories
 
-The scaffolding commands are plain Node file-copying with `{{TOKEN}}`
-substitution against the static template sources in `templates/`. The visual
-designer (`src/designerEditorProvider.ts`, `media/*`) shells out to a small
-bundled, dependency-free Go CLI (`tool/*.go`, driven via `src/goTool.ts`) that
-parses and rewrites `-designer.go` files; that CLI is built once on first
-activation into the extension's global storage, which is why a Go toolchain is
-a requirement.
+Use sibling directories `GoForms` and `GoFormsDesigner`, or point `GOFORMS_DIR` at a local GoForms checkout. Install Node.js 22 or later, npm and Go 1.23 or later. Desktop builds and race detection also require a working native toolchain. From the extension directory run
 
-The designer never edits the file as text from the webview. Every change is an
-operation sent to the Go tool, which applies it to the AST and writes the file
-back gofmt-formatted, so a designer edit and a hand edit produce the same file.
-
-## Keeping the preview honest
-
-The canvas is meant to show what will really appear at runtime, so
-`media/gridLayout.js` is a deliberate port of `DataGridView`'s column-fitting
-policy from GoForms rather than an approximation.
-
-`npm test` checks that port against `test/grid-golden.json`, a fixture
-GoForms' own `TestGoldenGridWidths` generates. Regenerate it after touching
-either side:
-
-    cd ../GoForms && go test -run TestGoldenGridWidths .   # a GoForms checkout
-    cd ../GoFormsDesigner && npm test
-
-The two sides drift silently when they drift at all - a column ends up a few
-pixels off in the canvas and nowhere else - so the fixture is the only thing
-that reports it.
-
-Docking and the two layout panels are ported the same way: `media/dockLayout.js`
-against `test/dock-golden.json` (`TestGoldenDockLayout`), and
-`media/panelLayout.js` - a FlowLayoutPanel's flow, a TableLayoutPanel's tracks
-and cells - against `test/panels-golden.json` (`TestGoldenPanelLayout`):
-
-    cd ../GoForms && go test -run 'TestGolden' .
-
-`media/geometry.js` - snapping, the Format commands, the selection rectangle -
-is ported from the NetForms designer and has no framework side; its tests
-check the math directly.
-
-## Building what the tool writes
-
-Every other tool test checks the text the tool writes. One more checks that it
-compiles: `TestGeneratedCodeCompilesAgainstGoForms` adds every control type
-with every property set, a table by cell and a control of the project's own,
-and builds the result against a GoForms checkout;
-`TestFormTemplatesBuildAndOpen` does the same for the New Form templates. Both
-need the checkout, and skip without it:
-
-    cd tool && GOFORMS_DIR=../../GoForms go test ./...
-
-They build for js/wasm, which needs no C compiler and no GL headers. CI checks
-out GoForms and runs them on Linux.
-
-## Installing
-
-### Option A: build a `.vsix` and install it (closest to "real" install)
-
-```
+```sh
 npm ci
-npm run package        # runs the bundle, then vsce package
-code --install-extension goforms-designer-<version>.vsix
+npm run verify:all -- --desktop
 ```
 
-`npm ci` rather than `npm install`: esbuild ships a native binary per
-platform, so a `node_modules` copied between Windows and Linux (or checked
-out on one and used on the other) fails the bundle step with a platform
-mismatch. `npm ci` installs from the lockfile for the machine it runs on.
+Omit `--desktop` for a headless checkout. From the library directory use `npm --prefix ../GoFormsDesigner run verify:all -- --desktop`. The repositories keep their own histories, modules, dependencies and versions.
 
-`npm run package` produces the `.vsix` in the repo root, and
-`code --install-extension` installs it exactly as installing from the
-Marketplace would. Reload the window afterwards if the editor was already
-open. Every green CI build also attaches a ready-made `.vsix`, and every
-release publishes one - see [Releasing](#releasing).
+The joint check typechecks the host, verifies the manuals, runs the Node and Go tests, builds the helper, exercises library examples, checks the form round trip, generates projects and packages the VSIX. The template checks build against the released Go module as well as a local checkout, when available. They compile the manual examples, event signatures and snippet defaults. Builds use read-only module files. On a prepared computer set `GOPROXY=off` to make a missing cached dependency fail immediately.
 
-To update after making changes, bump the `version` in `package.json`,
-re-run the three commands above, and reinstall (or use
-`code --install-extension <file> --force`).
+To work on a library version that has not been published yet, set `GOFORMS_DIR` and run `npm run test:templates -- --local-only --desktop`. A local pass alone cannot verify the public starter dependencies. When upgrading a starter, refresh `templates/common/go.mod` and `go.sum` from a small app that imports the published version. Keep the module and optional local replacement tokens. Verify a new project with no local replacement of GoForms.
 
-**If you use VS Code Profiles** (Profile icon in the bottom-left, or a
-custom profile shown in the window title): `code --install-extension` only
-installs into the *default* profile. If your window uses a named profile,
-the install silently doesn't apply there and the custom editor/commands
-never activate with no visible error. Install into that profile explicitly:
+## Short development cycle
 
-```
-code --profile "Your Profile Name" --install-extension goforms-designer-<version>.vsix
-```
+| Command | Scope |
+| --- | --- |
+| `npm run watch` | Rebuild `dist/extension.js` on host edits. Launch an Extension Development Host with F5 |
+| `npm run typecheck` | TypeScript against the minimum VS Code API |
+| `npm test` | Manifest, source, webview interactions, layout parity and documentation links |
+| `go test -C tool ./...` | AST operations and JSON protocols. Set `GOFORMS_DIR` to include compilation against the library |
+| `go test -C tool -race -count=1 ./...` | Race detector for the native helper tests |
+| `npm run docs` | Regenerate the API sections in both manuals, leaving the introductions intact |
+| `npm run check:docs` | Detect stale generated sections or missing control examples |
+| `npm run test:templates` | Generate all starter projects and build WebAssembly using the published module |
+| `npm run benchmark -- 121` | Compare a one-shot edit plan and an open session on the same form |
+| `npm run package` and `npm run check:package` | Create and inspect the VSIX, then build the packaged helper offline |
 
-(find the exact name in the profile switcher, or in the window title bar).
+Use the installed VS Code CLI and PowerShell 7 or later to exercise a clean profile on a desktop computer.
 
-### Option B: run from source in an Extension Development Host (fastest for development)
-
-```
-npm ci
-npm run build
+```powershell
+./scripts/check-editor.ps1 -Desktop
 ```
 
-Then open this folder in VS Code and press **F5** (or Run > Start
-Debugging). That launches a second "Extension Development Host" VS Code
-window with the extension loaded from source - no packaging step needed.
-`npm run watch` rebuilds on save if you want the F5 window to pick up
-changes after a reload (`Ctrl+R` / `Cmd+R` in the dev host window).
+The script installs the VSIX matching `package.json`, creates a project from its templates, activates the extension and checks commands, designer, navigation, local help, theme, languages and builds. Paths for extensions and settings are temporary. Use `-Android` to create the Android template and check its ARM64 APK with the installed NDK and fyne CLI. The test stops before installation. Use `-Keep` for a failed run you need to inspect. After publication add `-Marketplace` to install the exact version from the gallery instead of the local package.
 
-## Releasing
+## Editing architecture
 
-Publishing is driven by the version in `package.json`; the tag only has to
-agree with it, and `.github/workflows/release.yml` fails the run if it does
-not — a mismatch is the one mistake a marketplace accepts and then serves
-forever.
+1. `media/workbench.js` owns tool windows, toolbar, resizing and focus. `media/toolbox.js` owns search and favorites. `media/designer.js` coordinates the canvas, selection, properties and events. `media/theme.js` edits application themes. The webviews send structured operations.
+2. `src/designerEditorProvider.ts` serializes messages for an open form. `src/layoutSession.ts` talks to a private Go process over stdin and stdout. `src/goTool.ts` caches its binary in VS Code global storage and shares the first build between editors.
+3. `tool/session.go` reads the form, catalog and project controls. `tool/plan.go` uses the Go AST to prepare changes to the layout and affected methods. The session supports read-only `open`, `parse` and `plan` calls. See the [protocol and standalone tools](tool/README-tool.md).
+4. `src/history.ts` checks for dirty editor buffers and changed disk contents before writing affected files. Undo and redo compare the expected versions again. Keep tests for hand edits outside the layout, operations across several files and cancellation before applying a plan.
+5. `src/scaffold.ts` creates a new project in a temporary directory, using `templates/common` plus the selected project and optional styles. `src/templateText.ts` supplies translated starter content. `src/build.ts` runs desktop, WebAssembly and Android builds.
 
-    # bump "version" in package.json, update CHANGELOG.md, commit, then:
-    git tag v0.7.0
-    git push origin v0.7.0
+The helper selects capabilities from the nearest module. When adding a property or event, update `tool/catalog.go`, the parser and writer, descriptions in both languages and `tool/compat.go` where earlier library versions need a narrower selection. Test changes with a real generated project. The designer should preserve code it does not understand.
 
-That runs the full check suite, builds the `.vsix`, publishes it to the VS
-Code Marketplace and to Open VSX, and cuts a GitHub release with the `.vsix`
-attached. Editors that pull from either marketplace then offer the update on
-their own.
+## Preview and documentation
 
-Two optional repository secrets decide how far it goes. `VSCE_PAT` is an
-Azure DevOps token with *Marketplace: Manage* for the `goforms` publisher;
-`OVSX_PAT` is an Open VSX access token, which is what reaches VSCodium,
-Cursor, Gitpod and code-server. A publishing step whose token is missing is
-skipped rather than failed, so a fork with neither still gets a release with
-an installable `.vsix` on it.
+Compare the JS implementations of column sizing, docking, flow and table layout against the GoForms tests. Regenerate the corresponding `test/*-golden.json` fixtures from the library with `go test -run TestGolden .` and check the diff. The webview tests use the DOM shim in `testlib`. Keep keyboard, selection and error recovery tests beside each interaction change.
 
-`workflow_dispatch` runs the same job with `dry_run` on: everything is built
-and verified, nothing is published.
+The two files `docs/designer.ru.md` and `docs/designer.md` each contain a complete user guide and control reference. Edit the introduction above the generated marker directly. Update `scripts/control-examples.cjs`, `media/translations.js`, `media/ui.js` and the Go catalog for the generated part, then run `npm run docs`. Keep each type heading equal to the Go type. The Alt+F1 command uses the lowercase heading as its anchor. Tests check cross-language links and packaged assets.
 
-## Repo layout
+## Measuring edit latency
 
-```
-src/
-  extension.ts               <- activation, and the commands that act on files
-  scaffold.ts                <- template copying, token substitution, validation
-  goTool.ts                  <- the only caller of the bundled Go CLI
-  designerEditorProvider.ts  <- the designer's custom editor and its webview host
-media/                       <- webview assets: the canvas, its layout
-                                ports (dock, flow and table, the grid), the
-                                canvas geometry, plus the theme editor
-templates/
-  empty/                     <- minimal project (go.mod, main.go, MainForm)
-  forms/                     <- New Form's kinds: dialog, about, login, splash
-  example/                   <- a fuller project, adapted from GoFormsDemo
-test/                        <- the extension's tests
-testlib/                     <- the DOM shim they run media/*.js against
-tool/                        <- the Go CLI: every read and write of Go source
-```
+`scripts/benchmark.cjs` builds a helper and repeatedly prepares the same change on the example form. It discards three warm-up iterations per method and checks that every result contains the expected coordinates and that the source stays unchanged. The one-shot command and the session use the same edit code.
 
-The split that matters is `src/` against `tool/`: nothing in `src/` parses or
-writes Go. It builds `tool/` on first activation, caches the binary, and
-exchanges JSON with it (see `tool/README-tool.md`).
+| Windows x64, 19 controls | Observations | Median | 95th percentile |
+| --- | ---: | ---: | ---: |
+| New Go process, first run | 120 | 40.77 ms | 74.63 ms |
+| Reused Go session, first run | 120 | 1.73 ms | 15.87 ms |
+| New Go process, second run | 121 | 23.06 ms | 52.19 ms |
+| Reused Go session, second run | 121 | 1.30 ms | 2.11 ms |
+
+The first run used the upper middle sample as its median. The current benchmark averages the two middle samples for even counts.
+
+This local measurement includes process communication, file reads, parsing, edits in memory and JSON. It excludes disk writes, webview rendering and user input. Machine load, antivirus and cache state affect the figures. Repeat on the machines used for development before drawing conclusions about end-to-end responsiveness.
+
+## Release
+
+1. Update `package.json` and `package-lock.json` together, then add a `## X.Y.Z` section in `CHANGELOG.md`. Review `node scripts/release-notes.cjs`.
+2. Run the joint check and the installed-editor check. Push the reviewed commit and inspect CI on Windows, Linux and macOS. CI attaches an installable VSIX.
+3. If uploading through the publisher portal, use the checked VSIX under the existing `goforms.goforms-designer` listing. Verify that the publisher and version are correct.
+4. Push a matching annotated `vX.Y.Z` tag. The release workflow checks the version, tests and packages the extension and attaches the VSIX to the GitHub release. Configured `VSCE_PAT` and `OVSX_PAT` enable registry publication. The VS Code publish step accepts a version already submitted manually. Keep publishing credentials in the repository's secret store.
+5. Confirm the release asset and run `./scripts/check-editor.ps1 -Marketplace -Desktop` after the Marketplace lists the version.

@@ -70,3 +70,24 @@ test('a paste cascades instead of stacking', () => {
 	assert.equal(G.pasteOffset(at, [{ x: 10, y: 10 }]), 8);
 	assert.equal(G.pasteOffset(at, [{ x: 10, y: 10 }, { x: 18, y: 18 }]), 16);
 });
+
+test('eight resize handles keep the opposite edges in place', () => {
+	const initial = { x: 25, y: 30, w: 70, h: 40 };
+	for (const edge of ['n', 'ne', 'e', 'se', 's', 'sw', 'w', 'nw']) {
+		const r = G.resizeFrom(initial, edge, 7, -9, [], box, 0).rect;
+		assert.equal(r.x, edge.includes('w') ? 32 : 25, edge);
+		assert.equal(r.y, edge.includes('n') ? 21 : 30, edge);
+		assert.equal(r.x + r.w, edge.includes('e') ? 102 : 95, edge);
+		assert.equal(r.y + r.h, edge.includes('s') ? 61 : 70, edge);
+	}
+	assert.deepEqual(initial, { x: 25, y: 30, w: 70, h: 40 });
+});
+
+test('top and left handles snap to nearby controls and enforce minimum sizes', () => {
+	const initial = { x: 20, y: 20, w: 90, h: 60 };
+	const result = G.resizeFrom(initial, 'nw', -7, -9, [{ x: 10, y: 10, w: 200, h: 250 }], box);
+	assert.deepEqual(result.rect, { x: 10, y: 10, w: 100, h: 70 });
+	assert.equal(result.guides.length, 2);
+	assert.deepEqual(G.resizeFrom(initial, 'nw', 200, 200, [], box).rect, { x: 100, y: 70, w: 10, h: 10 });
+	assert.deepEqual(G.resizeFrom(initial, 'nw', -200, -200, [], box).rect, { x: 0, y: 0, w: 110, h: 80 });
+});

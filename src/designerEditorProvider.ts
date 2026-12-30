@@ -8,16 +8,24 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import * as vscode from 'vscode';
-import { GoFormsTool, FormModel, ControlDesc } from './goTool';
+import { GoFormsTool, FormModel, ControlDesc, EditPlan, EnsureHandlerResult } from './goTool';
+import { LayoutSession } from './layoutSession';
+import { FormHistory } from './history';
+import { chooseLanguage, language, tr } from './i18n';
 
 /** Messages sent FROM the webview TO this provider. */
 type InboundMessage =
 	| { type: 'ready' }
+	| { type: 'favorite'; control: string; pinned: boolean }
+	| { type: 'documentation'; topic: string }
+	| { type: 'language'; language: 'ru' | 'en' }
+	| { type: 'openSource'; line?: number }
+	| { type: 'command'; name: 'run' | 'build' | 'debug' | 'browser' | 'setup' | 'prepare' | 'newForm' }
 	// `handlers` names stub methods the ops are about to reference (a
 	// ToolStrip button's click, say, which is written straight into the add
 	// call rather than through setEvent). They are created first, so the file
 	// never spends a moment referencing a method that doesn't exist.
-	| { type: 'apply'; ops: import('./goTool').Op[]; handlers?: { method: string; paramType: string }[] }
+	| { type: 'apply'; request?: number; group?: string; ops: import('./goTool').Op[]; handlers?: { method: string; paramType: string }[] }
 	// reveal opens the handler once it is wired - what a double-click on a
 	// control does.
 	| { type: 'wireEvent'; id: string; event: string; handler: string; paramType?: string; reveal?: boolean }
@@ -39,7 +47,7 @@ type InboundMessage =
 
 /** Messages sent FROM this provider TO the webview. */
 type OutboundMessage =
-	| { type: 'init'; model: FormModel; catalog: Record<string, ControlDesc>; categories: string[] }
+	| { type: 'init'; favorites: string[]; model: FormModel; catalog: Record<string, ControlDesc>; categories: string[] }
 	| { type: 'model'; model: FormModel }
 	| { type: 'error'; message: string }
 	| { type: 'info'; message: string }
@@ -59,28 +67,106 @@ type OutboundMessage =
  */
 let designerClipboard: { data: unknown; source: string } | undefined;
 
+/** Preferences belong to the VS Code workspace, not a particular form.
+ * Store a delta from the requesting view so other open forms never lose
+ * an unrelated pin. This state never goes into the generated project. */
+class Favorites {
+	private readonly key = 'goforms.favoriteControls';
+	private readonly changed = new vscode.EventEmitter<string[]>();
+	readonly onChange = this.changed.event;
+	private readonly names: Set<string>;
+
+	constructor(private readonly state: vscode.Memento) {
+		this.names = new Set(state.get<string[]>(this.key, []));
+	}
+
+	get all(): string[] { return [...this.names]; }
+
+	async set(control: string, pinned: boolean): Promise<void> {
+		if (typeof control !== 'string' || control.length > 512 || !control || typeof pinned !== 'boolean') return;
+		if (this.names.has(control) === pinned) return;
+		if (pinned) this.names.add(control);
+		else this.names.delete(control);
+		const values = this.all;
+		this.changed.fire(values);
+		await this.state.update(this.key, values);
+	}
+
+	dispose(): void { this.changed.dispose(); }
+}
+
 class DesignerDocumentSession {
 	private lastModel: FormModel | undefined;
-	/**
-	 * The file content as this session last left it on disk.
-	 *
-	 * The Go tool writes the file directly, so VS Code notices the change and
-	 * reloads the TextDocument, which fires onDidChangeTextDocument - our own
-	 * edit coming back at us. Re-initializing the webview for that is not
-	 * merely wasteful: a full init resets the canvas, so the control the user
-	 * had selected was deselected after every single property change. Only a
-	 * change that does *not* match what we wrote is a real outside edit.
-	 */
+	private readonly layout: LayoutSession;
+	private closed = false;
+	// Compare VS Code's file watcher events against our exact last write.
 	private lastWrittenText: string | undefined;
 
 	constructor(
 		private readonly tool: GoFormsTool,
 		private readonly document: vscode.TextDocument,
-		private readonly webviewPanel: vscode.WebviewPanel
-	) {}
+		private readonly webviewPanel: vscode.WebviewPanel,
+		private readonly favorites: Favorites
+	) {
+		this.layout = new LayoutSession(tool, document.uri.fsPath);
+	}
+
+	dispose(): void {
+		this.closed = true;
+		// Finish any edits already accepted before the tab was closed.
+		if (!this.busy) this.layout.dispose();
+	}
+
+	// Never run two writers against the same source. Only consecutive absolute
+	// positions from the same key repeat can replace each other in the queue.
+	private readonly queue: InboundMessage[] = [];
+	private busy = false;
+	private request?: number;
+	private readonly history = new FormHistory(file =>
+		vscode.workspace.textDocuments.some(doc =>
+			doc.isDirty && doc.uri.scheme === 'file' && path.relative(file, doc.uri.fsPath) === ''));
+
+	enqueue(message: InboundMessage): void {
+		if (this.closed) return;
+		const last = this.queue.at(-1);
+		if (message.type === 'ready' && last?.type === 'ready') return;
+		if (message.type === 'apply' && message.group && last?.type === 'apply' &&
+			last.group === message.group && !message.handlers && !last.handlers &&
+			last.ops.length === message.ops.length && last.ops.every((op, i) =>
+				op.op === 'setBounds' && message.ops[i].op === 'setBounds' && op.id === message.ops[i].id)) {
+			this.queue[this.queue.length - 1] = message;
+		} else {
+			this.queue.push(message);
+		}
+		if (!this.busy) void this.drain();
+	}
+
+	private async drain(): Promise<void> {
+		this.busy = true;
+		try {
+			while (this.queue.length) {
+				const message = this.queue.shift()!;
+				this.request = message.type === 'apply' ? message.request : undefined;
+				try {
+					await this.handleMessage(message);
+				} catch (error) {
+					this.post({ type: 'error', message: describeError(error) });
+				} finally {
+					this.request = undefined;
+				}
+			}
+		} finally {
+			this.busy = false;
+			if (this.closed) this.layout.dispose();
+		}
+	}
 
 	private post(message: OutboundMessage): void {
-		this.webviewPanel.webview.postMessage(message);
+		if (this.closed) {
+			if (message.type === 'error') void vscode.window.showErrorMessage(message.message);
+			return;
+		}
+		void this.webviewPanel.webview.postMessage({ ...message, ...this.history.state, request: this.request });
 	}
 
 	/** True when a document change is just this session's own write echoing
@@ -101,37 +187,15 @@ class DesignerDocumentSession {
 	}
 
 	async sendInit(): Promise<void> {
-		const filePath = this.document.uri.fsPath;
-		let catalog: Record<string, ControlDesc>;
-		let categories: string[];
-		try {
-			catalog = await this.tool.catalog();
-			categories = await this.tool.categories();
-		} catch (err) {
-			this.post({ type: 'parseError', message: describeError(err) });
-			return;
-		}
-		// The project's own controls go first in the toolbox, as Visual
-		// Studio puts a project's components at the top. A module that cannot
-		// be read only costs that group, never the designer.
-		try {
-			const own = await this.tool.projectControls(filePath);
-			if (Object.keys(own).length) {
-				catalog = { ...catalog, ...own };
-				categories = ['Project Controls', ...categories.filter((c) => c !== 'Project Controls')];
-			}
-		} catch {
-			// no go.mod, or a package that does not parse: no group
-		}
-
 		this.post({
 			type: 'resourceBase',
-			uri: this.webviewPanel.webview.asWebviewUri(vscode.Uri.file(path.dirname(filePath))).toString(),
+			uri: this.webviewPanel.webview.asWebviewUri(vscode.Uri.file(path.dirname(this.document.uri.fsPath))).toString(),
 		});
 		try {
-			const model = await this.tool.parse(filePath);
+			const { model, catalog, categories, source } = await this.layout.open();
 			this.lastModel = model;
-			this.post({ type: 'init', model, catalog, categories });
+			this.lastWrittenText = source;
+			this.post({ type: 'init', model, catalog, categories, favorites: this.favorites.all });
 		} catch (err) {
 			this.post({ type: 'parseError', message: describeError(err) });
 		}
@@ -144,35 +208,53 @@ class DesignerDocumentSession {
 				await this.sendInit();
 				return;
 
-			case 'apply':
-				try {
-					// Snapshot before mutating: the Go tool rewrites the file
-					// on disk rather than through a TextDocument edit, so
-					// VS Code's own undo stack never sees these changes.
-					await this.saveFormFiles(filePath);
-					this.pushUndo(filePath);
-					await this.ensureStubs(filePath, message.handlers);
-					const model = await this.tool.apply(filePath, message.ops);
-					this.lastModel = model;
-					this.noteWritten(filePath);
-					this.post({ type: 'model', model });
-				} catch (err) {
-					// The apply was atomic and rolled itself back, so the
-					// snapshot we just pushed describes a state that never
-					// changed - drop it rather than making the user undo a
-					// no-op.
-					this.undoStack.pop();
-					this.post({ type: 'error', message: describeError(err) });
-				}
+			case 'apply': {
+				const plan = await this.layout.plan(message.ops, message.handlers);
+				this.commit(plan, message.group);
+				this.post({ type: 'model', model: plan.model });
 				return;
-
+			}
 			case 'undo':
-				await this.stepHistory(filePath, this.undoStack, this.redoStack, 'Nothing to undo');
+			case 'redo':
+				this.history.step(message.type === 'undo');
+				this.noteWritten(filePath);
+				this.lastModel = await this.layout.parse();
+				this.post({ type: 'model', model: this.lastModel });
 				return;
 
-			case 'redo':
-				await this.stepHistory(filePath, this.redoStack, this.undoStack, 'Nothing to redo');
+			case 'favorite':
+				await this.favorites.set(message.control, message.pinned);
 				return;
+
+			case 'documentation':
+				await vscode.commands.executeCommand('goforms.openHelp', message.topic);
+				return;
+
+			case 'language':
+				await chooseLanguage(message.language);
+				return;
+
+			case 'openSource': {
+				const line = Math.max(0, Math.min(this.document.lineCount - 1, (message.line || 1) - 1));
+				const pos = new vscode.Position(line, 0);
+				await vscode.commands.executeCommand('vscode.openWith', this.document.uri, 'default', {
+					selection: new vscode.Range(pos, pos), preview: false,
+				});
+				return;
+			}
+
+			case 'command': {
+				const commands = {
+					run: 'goforms.runDesktop', build: 'goforms.build', debug: 'goforms.debug',
+					browser: 'goforms.runWasm', setup: 'goforms.checkSetup',
+					prepare: 'goforms.prepareProject', newForm: 'goforms.newForm',
+				};
+				if (!Object.prototype.hasOwnProperty.call(commands, message.name)) return;
+				// Launch only a declared action. Long-running commands don't own the edit queue.
+				void vscode.commands.executeCommand(commands[message.name], this.document.uri).then(undefined,
+					err => this.post({ type: 'error', message: describeError(err) }));
+				return;
+			}
 
 			case 'wireEvent':
 				await this.handleWireEvent(message);
@@ -188,7 +270,7 @@ class DesignerDocumentSession {
 
 			case 'paste':
 				if (!designerClipboard) {
-					this.post({ type: 'info', message: 'Nothing to paste - copy a control first (Ctrl+C).' });
+					this.post({ type: 'info', message: tr('Сначала скопируйте элемент с помощью Ctrl+C.', 'Nothing to paste. Copy a control first (Ctrl+C).') });
 					return;
 				}
 				this.post({
@@ -199,7 +281,7 @@ class DesignerDocumentSession {
 				return;
 
 			case 'viewCode':
-				await vscode.commands.executeCommand('goforms.viewCode');
+				await vscode.commands.executeCommand('goforms.viewCode', this.document.uri);
 				return;
 
 			case 'rescanToolbox':
@@ -220,96 +302,16 @@ class DesignerDocumentSession {
 		}
 	}
 
-	/** Creates any handler stubs an apply is about to reference. A ToolStrip
-	 * button names its callback inside the add call itself, so unlike a
-	 * setEvent wiring there is no separate step that would create it - without
-	 * this the generated file would reference a method that doesn't exist and
-	 * stop compiling. */
-	private async ensureStubs(
-		filePath: string,
-		handlers: { method: string; paramType: string }[] | undefined
-	): Promise<void> {
-		if (!handlers?.length || !this.lastModel) {
-			return;
+	private commit(plan: EditPlan, group?: string): void {
+		const file = this.document.uri.fsPath;
+		const layout = plan.changes.find(c => c.file === file);
+		if (layout && this.lastWrittenText !== undefined && layout.before !== this.lastWrittenText) {
+			throw new Error(tr('Разметка изменилась вне дизайнера. Обновите форму перед правкой.',
+				'The layout was changed outside the designer. Reload the form before editing.'));
 		}
-		const { receiverType, recvVar } = this.lastModel;
-		const created: string[] = [];
-		for (const h of handlers) {
-			const result = await this.tool.ensureHandler(filePath, receiverType, recvVar, h.method, h.paramType);
-			if (result.created) {
-				created.push(`${result.method} in ${result.file.split(/[\\/]/).pop()}`);
-			}
-		}
-		if (created.length) {
-			this.post({ type: 'info', message: `Created ${created.join(', ')}` });
-		}
-	}
-
-	/**
-	 * File snapshots taken before each apply. The designer edits the file
-	 * through the Go tool, which writes it directly, so the editor's normal
-	 * undo does not cover designer actions - this is the designer's own
-	 * history.
-	 *
-	 * A snapshot holds the whole form, not just the designer file: a rename
-	 * also rewrites the hand-written half, and wiring an event writes a stub
-	 * into it. Restoring only `-designer.go` after those left the code file
-	 * naming a control or a method the designer file no longer had, and the
-	 * project stopped compiling on Ctrl+Z.
-	 */
-	private undoStack: FormSnapshot[] = [];
-	private redoStack: FormSnapshot[] = [];
-	private static readonly maxHistory = 100;
-
-	private pushUndo(filePath: string): void {
-		this.undoStack.push(snapshotForm(filePath));
-		if (this.undoStack.length > DesignerDocumentSession.maxHistory) {
-			this.undoStack.shift();
-		}
-		// Any new edit invalidates the redo branch, as in every editor.
-		this.redoStack.length = 0;
-	}
-
-	/**
-	 * Saves whichever of the form's files an editor holds unsaved changes
-	 * for, before the tool writes them on disk. Without it the tool wrote
-	 * under an editor that still had the old text, and the user was left
-	 * choosing between their unsaved edits and the designer's change - or,
-	 * having typed into MainForm.go and then renamed a control, losing one of
-	 * the two without being asked.
-	 */
-	private async saveFormFiles(filePath: string): Promise<void> {
-		const files = new Set(formFiles(filePath).map((f) => path.resolve(f)));
-		for (const doc of vscode.workspace.textDocuments) {
-			if (doc.isDirty && doc.uri.scheme === 'file' && files.has(path.resolve(doc.uri.fsPath))) {
-				await doc.save();
-			}
-		}
-	}
-
-	/** Moves one step between two history stacks, restoring the files. */
-	private async stepHistory(
-		filePath: string,
-		from: FormSnapshot[],
-		to: FormSnapshot[],
-		emptyMessage: string
-	): Promise<void> {
-		const snapshot = from.pop();
-		if (snapshot === undefined) {
-			this.post({ type: 'error', message: emptyMessage });
-			return;
-		}
-		try {
-			await this.saveFormFiles(filePath);
-			to.push(snapshotForm(filePath, snapshot));
-			restoreForm(snapshot);
-			const model = await this.tool.parse(filePath);
-			this.lastModel = model;
-			this.noteWritten(filePath);
-			this.post({ type: 'model', model });
-		} catch (err) {
-			this.post({ type: 'error', message: describeError(err) });
-		}
+		this.history.commit(plan.changes, group);
+		this.lastModel = plan.model;
+		if (layout) this.lastWrittenText = layout.after ?? undefined;
 	}
 
 	/**
@@ -322,8 +324,8 @@ class DesignerDocumentSession {
 		const filePath = this.document.uri.fsPath;
 		const picked = await vscode.window.showOpenDialog({
 			canSelectMany: false,
-			title: 'Choose a picture',
-			filters: { Pictures: ['png', 'jpg', 'jpeg', 'gif', 'svg'] },
+			title: tr('Выберите изображение', 'Choose a picture'),
+			filters: { [tr('Изображения', 'Pictures')]:  ['png', 'jpg', 'jpeg', 'gif', 'svg'] },
 		});
 		if (!picked?.length) return;
 		try {
@@ -344,7 +346,7 @@ class DesignerDocumentSession {
 			return;
 		}
 		if (!types.length) {
-			this.post({ type: 'info', message: 'The project has no exported struct with exported fields to make columns from.' });
+			this.post({ type: 'info', message: tr('Не найдена экспортируемая структура с открытыми полями для столбцов.', 'No exported struct with exported fields was found for the columns.') });
 			return;
 		}
 		const pick = await vscode.window.showQuickPick(
@@ -354,134 +356,43 @@ class DesignerDocumentSession {
 				detail: t.import,
 				t,
 			})),
-			{ title: 'GoForms: Columns from a type', placeHolder: 'The records the grid will show' }
+			{ title: tr('GoForms · Столбцы из структуры', 'GoForms · Columns from a type'), placeHolder: tr('Выберите тип записей таблицы', 'The records the grid will show') }
 		);
 		if (pick) this.post({ type: 'dataType', id, fields: pick.t.fields });
 	}
 
-	/** Jumps straight to an already-wired event handler's method definition,
-	 * in whichever file ensureHandler resolves it to (the paired hand-written
-	 * file, or its documented fallback) - reuses ensureHandler rather than
-	 * duplicating its file-resolution/fallback logic, since for an existing
-	 * handler it's a no-op lookup (alreadyExisted: true) that just returns
-	 * the file + line to jump to. */
-	private async handleGotoHandler(message: { id: string; event: string; handler: string }): Promise<void> {
-		const filePath = this.document.uri.fsPath;
-		if (!this.lastModel) {
-			this.post({ type: 'error', message: 'Cannot jump to handler before the form model has loaded.' });
-			return;
-		}
-		const { receiverType, recvVar } = this.lastModel;
-		try {
-			const result = await this.tool.ensureHandler(filePath, receiverType, recvVar, message.handler);
-			const doc = await vscode.workspace.openTextDocument(result.file);
-			const line = Math.max(0, result.line - 1);
-			const editor = await vscode.window.showTextDocument(doc, { preview: false });
-			const pos = new vscode.Position(line, 0);
-			editor.selection = new vscode.Selection(pos, pos);
-			editor.revealRange(new vscode.Range(pos, pos), vscode.TextEditorRevealType.InCenter);
-		} catch (err) {
-			this.post({ type: 'error', message: describeError(err) });
-		}
+	private async reveal(result: EnsureHandlerResult): Promise<void> {
+		const doc = await vscode.workspace.openTextDocument(result.file);
+		const editor = await vscode.window.showTextDocument(doc, { preview: false });
+		// An existing tab can still be receiving its file watcher update.
+		const line = Math.max(0, result.line - 1);
+		const pos = new vscode.Position(result.created ? line + 1 : line, result.created ? 1 : 0);
+		editor.selection = new vscode.Selection(pos, pos);
+		editor.revealRange(new vscode.Range(pos, pos), vscode.TextEditorRevealType.InCenter);
 	}
 
-	private async handleWireEvent(message: {
-		id: string;
-		event: string;
-		handler: string;
-		paramType?: string;
-		reveal?: boolean;
-	}): Promise<void> {
-		const filePath = this.document.uri.fsPath;
-		if (!this.lastModel) {
-			this.post({ type: 'error', message: 'Cannot wire event before the form model has loaded.' });
-			return;
+	private async handleGotoHandler(message: { handler: string }): Promise<void> {
+		if (!this.lastModel) return;
+		const plan = await this.layout.plan([], [{ method: message.handler }]);
+		const result = plan.handlers?.[0];
+		if (!result) return;
+		if (result.created) {
+			throw new Error(tr(`Метод ${message.handler} не найден. Создайте его в разделе «События».`,
+				`Method ${message.handler} not found. Create it in Events.`));
 		}
-		const { receiverType, recvVar } = this.lastModel;
-		await this.saveFormFiles(filePath);
-		this.pushUndo(filePath);
-		try {
-			const result = await this.tool.ensureHandler(filePath, receiverType, recvVar, message.handler, message.paramType);
-			const model = await this.tool.apply(filePath, [
-				{ op: 'setEvent', id: message.id, event: message.event, handler: message.handler },
-			]);
-			this.lastModel = model;
-			this.noteWritten(filePath);
-			this.post({ type: 'handlerWired', result, model });
-			if (message.reveal) {
-				await this.handleGotoHandler(message);
-			}
-		} catch (err) {
-			this.undoStack.pop();
-			this.post({ type: 'error', message: describeError(err) });
-		}
+		await this.reveal(result);
 	}
-}
 
-/**
- * One undo step: the content of every file of the form as it was, with
- * `null` for a file that did not exist yet (the code file an event's first
- * stub created).
- */
-type FormSnapshot = Map<string, string | null>;
-
-/**
- * The files one designer edit can write: the designer file itself and the
- * hand-written Go files beside it - its paired `Foo.go`, or whichever file
- * ensure-handler falls back to (see tool/ensurehandler.go). Test files are
- * left out; nothing the tool does touches them.
- */
-export function formFiles(designerPath: string): string[] {
-	const dir = path.dirname(designerPath);
-	const out = [designerPath];
-	let names: string[] = [];
-	try {
-		names = fs.readdirSync(dir);
-	} catch {
-		return out;
-	}
-	for (const name of names.sort()) {
-		if (!name.endsWith('.go') || name.endsWith('-designer.go') || name.endsWith('_test.go')) continue;
-		out.push(path.join(dir, name));
-	}
-	// The paired file may not exist yet; it is still one the next edit can
-	// create, and undoing that edit has to know it was absent.
-	const paired = designerPath.replace(/-designer\.go$/, '.go');
-	if (!out.includes(paired)) out.push(paired);
-	return out;
-}
-
-/** Reads the form's files. `also` adds the paths a snapshot being undone
- * named, so a file created since is recorded as present and restored. */
-export function snapshotForm(designerPath: string, also?: FormSnapshot): FormSnapshot {
-	const snap: FormSnapshot = new Map();
-	const paths = new Set(formFiles(designerPath));
-	if (also) for (const p of also.keys()) paths.add(p);
-	for (const p of paths) {
-		try {
-			snap.set(p, fs.readFileSync(p, 'utf8'));
-		} catch {
-			snap.set(p, null);
-		}
-	}
-	return snap;
-}
-
-/** Puts every file of a snapshot back, touching only those that differ. */
-export function restoreForm(snap: FormSnapshot): void {
-	for (const [p, content] of snap) {
-		let current: string | null = null;
-		try {
-			current = fs.readFileSync(p, 'utf8');
-		} catch {
-			current = null;
-		}
-		if (current === content) continue;
-		if (content === null) {
-			fs.rmSync(p, { force: true });
-		} else {
-			fs.writeFileSync(p, content, 'utf8');
-		}
+	private async handleWireEvent(message: Extract<InboundMessage, { type: 'wireEvent' }>): Promise<void> {
+		if (!this.lastModel) return;
+		const plan = await this.layout.plan([
+			{ op: 'setEvent', id: message.id, event: message.event, handler: message.handler },
+		], [{ method: message.handler, paramType: message.paramType }]);
+		const result = plan.handlers?.[0];
+		if (!result) throw new Error(tr('Не удалось создать обработчик.', 'Could not create the handler.'));
+		this.commit(plan);
+		this.post({ type: 'handlerWired', result, model: plan.model });
+		if (message.reveal) await this.reveal(result);
 	}
 }
 
@@ -530,7 +441,12 @@ export class GoFormsDesignerEditorProvider implements vscode.CustomTextEditorPro
 	 * the designer webview, not a text editor, is the active tab). */
 	public activeUri: vscode.Uri | undefined;
 
-	constructor(private readonly context: vscode.ExtensionContext) {}
+	private readonly favorites: Favorites;
+
+	constructor(private readonly context: vscode.ExtensionContext) {
+		this.favorites = new Favorites(context.workspaceState);
+		context.subscriptions.push(this.favorites);
+	}
 
 	public async resolveCustomTextEditor(
 		document: vscode.TextDocument,
@@ -550,7 +466,10 @@ export class GoFormsDesignerEditorProvider implements vscode.CustomTextEditorPro
 		webviewPanel.webview.html = this.buildHtml(webviewPanel.webview);
 
 		const tool = new GoFormsTool(this.context);
-		const session = new DesignerDocumentSession(tool, document, webviewPanel);
+		const session = new DesignerDocumentSession(tool, document, webviewPanel, this.favorites);
+		const favoriteSub = this.favorites.onChange(values => {
+			void webviewPanel.webview.postMessage({ type: 'favorites', favorites: values });
+		});
 
 		if (webviewPanel.active) {
 			this.activeUri = document.uri;
@@ -562,7 +481,7 @@ export class GoFormsDesignerEditorProvider implements vscode.CustomTextEditorPro
 		});
 
 		const messageSub = webviewPanel.webview.onDidReceiveMessage((message: InboundMessage) => {
-			void session.handleMessage(message);
+			session.enqueue(message);
 		});
 
 		// If the underlying file changes on disk from outside the webview
@@ -573,15 +492,25 @@ export class GoFormsDesignerEditorProvider implements vscode.CustomTextEditorPro
 		// Our own writes come back through here too, and re-initializing for
 		// those threw away the user's selection on every edit - see
 		// isSelfWrite.
-		const changeSub = vscode.workspace.onDidChangeTextDocument((e) => {
-			if (e.document.uri.toString() !== document.uri.toString()) return;
-			if (session.isSelfWrite(e.document.getText())) return;
-			void session.sendInit();
+		const refresh = (doc: vscode.TextDocument) => {
+			if (doc.uri.toString() !== document.uri.toString() || doc.isDirty || session.isSelfWrite(doc.getText())) return;
+			session.enqueue({ type: 'ready' });
+		};
+		const changeSub = vscode.workspace.onDidChangeTextDocument(e => refresh(e.document));
+		const saveSub = vscode.workspace.onDidSaveTextDocument(refresh);
+		const configSub = vscode.workspace.onDidChangeConfiguration(e => {
+			if (e.affectsConfiguration('goforms.language')) {
+				void webviewPanel.webview.postMessage({ type: 'language', language: language() });
+			}
 		});
 
 		webviewPanel.onDidDispose(() => {
+			session.dispose();
+			favoriteSub.dispose();
 			messageSub.dispose();
 			changeSub.dispose();
+			saveSub.dispose();
+			configSub.dispose();
 			viewStateSub.dispose();
 			if (this.activeUri?.toString() === document.uri.toString()) {
 				this.activeUri = undefined;
@@ -591,7 +520,6 @@ export class GoFormsDesignerEditorProvider implements vscode.CustomTextEditorPro
 
 	private buildHtml(webview: vscode.Webview): string {
 		const nonce = getNonce();
-		const scriptUri = webview.asWebviewUri(vscode.Uri.joinPath(this.context.extensionUri, 'media', 'designer.js'));
 		// gridLayout.js (DataGridView sizing) and renderPlan.js (the canvas
 		// diff) must load first; designer.js reads both off the global.
 		const gridLayoutUri = webview.asWebviewUri(
@@ -621,73 +549,25 @@ export class GoFormsDesignerEditorProvider implements vscode.CustomTextEditorPro
 		].join('; ');
 
 		return /* html */ `<!DOCTYPE html>
-<html lang="en">
+<html lang="${language()}">
 <head>
 	<meta charset="UTF-8" />
 	<meta http-equiv="Content-Security-Policy" content="${csp}" />
 	<meta name="viewport" content="width=device-width, initial-scale=1.0" />
 	<link href="${styleUri}" rel="stylesheet" />
+	<link href="${webview.asWebviewUri(vscode.Uri.joinPath(this.context.extensionUri, 'media', 'workbench.css'))}" rel="stylesheet" />
 	<title>GoForms Designer</title>
 </head>
 <body>
-	<div id="app">
-		<div id="main">
-			<div id="canvas-wrap">
-				<!-- The three canvas modes Visual Studio puts on its Layout and
-				     View menus: how big the form is drawn, whether it can be
-				     dragged, and the tab order overlay. -->
-				<div id="canvas-toolbar">
-					<label class="canvas-tool-label" for="zoom-select">Zoom</label>
-					<select id="zoom-select" title="How large the form is drawn. Does not change the form.">
-						<option value="0.5">50%</option>
-						<option value="0.75">75%</option>
-						<option value="1" selected>100%</option>
-						<option value="1.25">125%</option>
-						<option value="1.5">150%</option>
-						<option value="2">200%</option>
-						<option value="fit">Fit</option>
-					</select>
-					<button type="button" id="lock-toggle" class="canvas-tool" aria-pressed="false"
-						title="Lock Controls — click still selects, but nothing moves or resizes">Lock</button>
-					<button type="button" id="taborder-toggle" class="canvas-tool" aria-pressed="false"
-						title="Tab Order — click the controls in the order you want Tab to visit them">Tab order</button>
-				</div>
-				<div id="canvas-scroll">
-					<div id="form-canvas"></div>
-				</div>
-				<!-- The component tray, as in the Visual Studio designer: the
-				     things that belong to the form but have no place on it -
-				     a Timer, the dialogs. Hidden until there is one. -->
-				<div id="component-tray" hidden>
-					<div id="component-tray-label">Components</div>
-					<div id="component-tray-items"></div>
-				</div>
-			</div>
-			<!-- One side panel with three tabs, as in the Visual Studio designer:
-			     the toolbox, the properties of whatever is selected, and the
-			     Document Outline. -->
-			<div id="side-panel">
-				<div id="side-tabs" role="tablist">
-					<button class="side-tab" data-tab="controls" role="tab">Controls</button>
-					<button class="side-tab active" data-tab="properties" role="tab">Properties</button>
-					<button class="side-tab" data-tab="outline" role="tab">Outline</button>
-				</div>
-				<div id="controls-panel" class="side-body" role="tabpanel" hidden></div>
-				<div id="properties-panel" class="side-body" role="tabpanel"></div>
-				<div id="outline-panel" class="side-body" role="tabpanel" hidden></div>
-				<!-- What the property under the mouse does, as the box under
-				     the Visual Studio property grid says it. -->
-				<div id="prop-help"></div>
-			</div>
-		</div>
-		<div id="toast-stack"></div>
-	</div>
+	<div id="app"></div>
 	<script nonce="${nonce}" src="${gridLayoutUri}"></script>
 	<script nonce="${nonce}" src="${renderPlanUri}"></script>
 	<script nonce="${nonce}" src="${dockLayoutUri}"></script>
 	<script nonce="${nonce}" src="${panelLayoutUri}"></script>
 	<script nonce="${nonce}" src="${geometryUri}"></script>
-	<script nonce="${nonce}" src="${scriptUri}"></script>
+	${['ui', 'translations', 'toolbox', 'workbench', 'designer'].map(name =>
+		`<script nonce="${nonce}" src="${webview.asWebviewUri(vscode.Uri.joinPath(this.context.extensionUri, 'media', name + '.js'))}"></script>`
+	).join('\n\t')}
 </body>
 </html>`;
 	}
@@ -725,7 +605,7 @@ export function register(context: vscode.ExtensionContext): vscode.Disposable[] 
 	const openDesignerReg = vscode.commands.registerCommand('goforms.openDesigner', async (uri?: vscode.Uri) => {
 		const target = uri ?? vscode.window.activeTextEditor?.document.uri;
 		if (!target) {
-			vscode.window.showWarningMessage('GoForms: open a *-designer.go file first.');
+			vscode.window.showWarningMessage(tr('Сначала откройте файл *-designer.go.', 'GoForms: open a *-designer.go file first.'));
 			return;
 		}
 		await vscode.commands.executeCommand('vscode.openWith', target, GoFormsDesignerEditorProvider.viewType);
@@ -740,7 +620,7 @@ export function register(context: vscode.ExtensionContext): vscode.Disposable[] 
 	const openAsTextReg = vscode.commands.registerCommand('goforms.openAsText', async (uri?: vscode.Uri) => {
 		const target = uri ?? provider.activeUri ?? vscode.window.activeTextEditor?.document.uri;
 		if (!target) {
-			vscode.window.showWarningMessage('GoForms: open a *-designer.go file first.');
+			vscode.window.showWarningMessage(tr('Сначала откройте файл *-designer.go.', 'GoForms: open a *-designer.go file first.'));
 			return;
 		}
 		await vscode.commands.executeCommand('vscode.openWith', target, 'default');

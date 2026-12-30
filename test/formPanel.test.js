@@ -141,7 +141,6 @@ test('an event already wired shows its handler', () => {
 
 test('the Form is not offered in the toolbox', () => {
 	const dom = boot();
-	dom.tabs.controls.dispatch('click');
 	const items = dom
 		.el('controls-panel')
 		.descendants.filter((e) => String(e.className).includes('toolbox-item'));

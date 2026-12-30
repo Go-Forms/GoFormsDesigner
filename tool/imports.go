@@ -13,7 +13,6 @@ import (
 	"bytes"
 	"go/ast"
 	"go/token"
-	"os"
 	"strconv"
 	"strings"
 )
@@ -84,16 +83,12 @@ func planImportEdits(r *parseResult, need []string) []edit {
 	return []edit{{at, at, text}}
 }
 
-// pruneImports deletes the imports the designer file no longer uses - the
+// unusedImports finds the imports the designer file no longer uses - the
 // package of the last project control removed from the form, or "time" once
 // its date picker is gone. An unused import does not compile, so deleting
 // one can never break a file; blank and dot imports are left alone, being
 // used in ways a reference count cannot see.
-func pruneImports(path string) error {
-	r, err := parseFile(path)
-	if err != nil {
-		return nil // not this pass's to report; the caller re-parses anyway
-	}
+func unusedImports(r *parseResult) []edit {
 	used := map[string]bool{}
 	ast.Inspect(r.file, func(n ast.Node) bool {
 		if sel, ok := n.(*ast.SelectorExpr); ok {
@@ -127,12 +122,5 @@ func pruneImports(path string) error {
 		}
 		edits = addLineDelete(edits, r.src, offset(r.fset, imp.Pos()), offset(r.fset, imp.End()))
 	}
-	if len(edits) == 0 {
-		return nil
-	}
-	buf, err := spliceEdits(r.src, edits)
-	if err != nil {
-		return err
-	}
-	return os.WriteFile(path, buf, 0o644)
+	return edits
 }

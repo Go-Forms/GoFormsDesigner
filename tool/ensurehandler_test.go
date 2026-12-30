@@ -85,6 +85,62 @@ func TestEnsureHandlerAddsTheMissingImport(t *testing.T) {
 	assertParses(t, src)
 }
 
+func TestHandlerInSeparateFileIsReusedEvenWithACodeBehind(t *testing.T) {
+	designer := handlerDir(t, map[string]string{
+		"MainForm.go": "package mainform\n",
+		"more.go":     "package mainform\nfunc (self MainForm) onClick() {}\n",
+	})
+	result, err := ensureHandler(designer, "MainForm", "mf", "onClick", noParams)
+	if err != nil || !result.AlreadyExisted || filepath.Base(result.File) != "more.go" || result.Line != 2 {
+		t.Fatalf("got %+v, %v", result, err)
+	}
+}
+
+func TestHandlerNameDoesNotConflictWithReceiver(t *testing.T) {
+	for _, name := range []string{"e", "sender"} {
+		s := stubText(name, "Form", "Click", "gf.MouseEventArgs")
+		assertParses(t, "package main\n"+s)
+		if strings.Contains(s, "("+name+" any") || strings.Contains(s, ", "+name+" gf.") {
+			t.Fatal(s)
+		}
+	}
+}
+
+func TestRefactorStaysWithinReceiverAndUpdatesOtherMethods(t *testing.T) {
+	designer := handlerDir(t, map[string]string{
+		"MainForm.go": "package mainform\n",
+		"events.go": `package mainform
+func (self *MainForm) refresh() {
+	self.lblWelcome.SetText("ok")
+	func(){ self.lblWelcome.Show() }()
+	func(self *Other){ self.lblWelcome.Hide() }(nil)
+}
+func (other *Other) change(){ other.lblWelcome.Show() }
+`,
+	})
+	plan, err := planAction(designer, actionRequest{Ops: []Op{{Op: "rename", ID: "lblWelcome", Value: "lblStatus"}}}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(plan.Changes) != 2 {
+		t.Fatalf("expected form and events, got %+v", plan.Changes)
+	}
+	for _, f := range plan.Changes {
+		if filepath.Base(f.File) == "events.go" {
+			if strings.Count(f.After, "lblStatus") != 2 || strings.Count(f.After, "lblWelcome") != 2 {
+				t.Fatal(f.After)
+			}
+		}
+	}
+}
+
+func TestRefactorDoesNotHideAnotherMethod(t *testing.T) {
+	designer := handlerDir(t, map[string]string{"extra.go": "package mainform\nfunc (*MainForm) refresh(){}\n"})
+	if _, err := planAction(designer, actionRequest{Ops: []Op{{Op: "rename", ID: "lblWelcome", Value: "refresh"}}}, true); err == nil {
+		t.Fatal("rename would hide a method")
+	}
+}
+
 func TestEnsureHandlerJoinsAnExistingImportBlock(t *testing.T) {
 	designer := handlerDir(t, map[string]string{
 		"MainForm.go": "package mainform\n\nimport (\n\t\"fmt\"\n)\n\nfunc (mf *MainForm) helper() { fmt.Println(\"x\") }\n",

@@ -8,6 +8,7 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import * as vscode from 'vscode';
+import { tr } from './i18n';
 
 export interface ByteRange {
 	start: number;
@@ -296,12 +297,10 @@ export interface ControlDesc {
  * missing toolchain but an invisible one - see findGo. */
 export class GoNotFoundError extends Error {
 	constructor(searched: string[]) {
-		super(
-			'GoForms Designer needs the Go toolchain once, to build its helper tool, and could not find it.\n\n' +
-			'Looked in: ' + searched.join(', ') + '.\n\n' +
-			'If Go is installed somewhere else, set "goforms.goPath" to the full path of the go executable ' +
-			'(for example /usr/local/go/bin/go), or launch the editor from a shell that has go on its PATH.'
-		);
+		super(tr(
+			`Чтобы собрать конструктор, установите Go или укажите путь к go в параметре goforms.goPath. Проверены ${searched.join(', ')}.`,
+			`Install Go or set goforms.goPath to the go executable to build the designer helper. Checked ${searched.join(', ')}.`
+		));
 	}
 }
 
@@ -348,7 +347,7 @@ export function findGo(): { go: string; searched: string[] } {
 
 	const configured = vscode.workspace.getConfiguration('goforms').get<string>('goPath')?.trim();
 	if (configured) {
-		searched.push(`the goforms.goPath setting (${configured})`);
+		searched.push(`goforms.goPath (${configured})`);
 		if (isExecutable(configured)) {
 			return { go: configured, searched };
 		}
@@ -402,12 +401,20 @@ function isExecutable(p: string): boolean {
  * a broken symlink or a version-manager shim with nothing behind it. */
 function canRun(goPath: string): boolean {
 	try {
-		cp.execFileSync(goPath, ['version'], { stdio: 'ignore', timeout: 15000 });
+		cp.execFileSync(goPath, ['version'], { stdio: 'ignore', timeout: 15000, windowsHide: true });
 		return true;
 	} catch {
 		return false;
 	}
 }
+
+export interface EditPlan {
+	model: FormModel;
+	changes: import('./history').FileChange[];
+	handlers?: EnsureHandlerResult[];
+}
+
+const building = new Map<string, Promise<void>>();
 
 export class GoFormsTool {
 	private binaryPath: string | undefined;
@@ -425,12 +432,18 @@ export class GoFormsTool {
 		const toolSrcDir = path.join(this.context.extensionPath, 'tool');
 		const storageDir = this.context.globalStorageUri.fsPath;
 		fs.mkdirSync(storageDir, { recursive: true });
-		const exeName = process.platform === 'win32' ? 'goformsdesigner.exe' : 'goformsdesigner';
+		const release = this.context.extension?.packageJSON?.version ?? 'dev';
+		const exeName = `goformsdesigner-${release}${process.platform === 'win32' ? '.exe' : ''}`;
 		const dest = path.join(storageDir, exeName);
 
 		const needsBuild = !fs.existsSync(dest) || isSourceNewer(toolSrcDir, dest);
-		if (needsBuild) {
-			await this.build(toolSrcDir, dest);
+		if (needsBuild || building.has(dest)) {
+			let ready = building.get(dest);
+			if (!ready) {
+				ready = this.build(toolSrcDir, dest).finally(() => building.delete(dest));
+				building.set(dest, ready);
+			}
+			await ready;
 		}
 		this.binaryPath = dest;
 		return dest;
@@ -447,14 +460,18 @@ export class GoFormsTool {
 				...process.env,
 				GO111MODULE: 'on',
 				GOFLAGS: '',
-				GOCACHE: process.env.GOCACHE || path.join(path.dirname(dest), 'gocache'),
+				GOWORK: 'off',
+				GOPROXY: 'off',
+				GOTOOLCHAIN: 'local',
+				GOCACHE: process.env.GOCACHE || (process.env.HOME || process.env.LOCALAPPDATA ? undefined : path.join(path.dirname(dest), 'gocache')),
 			};
-			cp.execFile(go, ['build', '-o', dest, '.'], { cwd: toolSrcDir, env }, (err, _stdout, stderr) => {
+			cp.execFile(go, ['build', '-buildvcs=false', '-o', dest, '.'], { cwd: toolSrcDir, env, windowsHide: true }, (err, _stdout, stderr) => {
 				if (err) {
 					if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
 						reject(new GoNotFoundError([go]));
 					} else {
-						reject(new Error(`go build failed (using ${go}): ${stderr || err.message}`));
+						reject(new Error(tr(`Не удалось собрать конструктор с помощью ${go}. ${stderr || err.message}`,
+							`go build failed (using ${go}). ${stderr || err.message}`)));
 					}
 					return;
 				}
@@ -475,7 +492,7 @@ export class GoFormsTool {
 	private async run(args: string[], stdin?: string): Promise<string> {
 		const bin = await this.ensureBinary();
 		return new Promise((resolve, reject) => {
-			const child = cp.execFile(bin, args, { maxBuffer: 1024 * 1024 * 16 }, (err, stdout, stderr) => {
+			const child = cp.execFile(bin, args, { maxBuffer: 1024 * 1024 * 32, windowsHide: true }, (err, stdout, stderr) => {
 				if (err) {
 					reject(new Error(stderr?.trim() || err.message));
 					return;
@@ -490,6 +507,11 @@ export class GoFormsTool {
 
 	async parse(designerPath: string): Promise<FormModel> {
 		return JSON.parse(await this.run(['parse', designerPath]));
+	}
+
+	/** The host commits only if the documents still match this plan. */
+	async plan(designerPath: string, ops: Op[], handlers?: { method: string; paramType?: string }[]): Promise<EditPlan> {
+		return JSON.parse(await this.run(['plan', designerPath], JSON.stringify({ ops, handlers })));
 	}
 
 	async apply(designerPath: string, ops: Op[]): Promise<FormModel> {
@@ -525,10 +547,9 @@ export class GoFormsTool {
 		return JSON.parse(await this.run(['theme-parse', stylesPath]));
 	}
 
-	/** Applies theme edits and returns the freshly re-parsed model. The batch
-	 * is atomic: a failure leaves the file exactly as it was. */
-	async themeApply(stylesPath: string, ops: ThemeOp[]): Promise<ThemeModel> {
-		return JSON.parse(await this.run(['theme-apply', stylesPath], JSON.stringify(ops)));
+	/** Plan a whole theme change before the shared history commits it. */
+	async themePlan(stylesPath: string, ops: ThemeOp[]): Promise<{ model: ThemeModel; changes: EditPlan['changes'] }> {
+		return JSON.parse(await this.run(['theme-plan', stylesPath], JSON.stringify(ops)));
 	}
 
 	/** The project's own controls (see tool/project.go), keyed like the
@@ -561,7 +582,7 @@ export class GoFormsTool {
 function isSourceNewer(srcDir: string, binPath: string): boolean {
 	const binMtime = fs.statSync(binPath).mtimeMs;
 	for (const f of fs.readdirSync(srcDir)) {
-		if (!f.endsWith('.go') && f !== 'go.mod') {
+		if (f.endsWith('_test.go') || !f.endsWith('.go') && f !== 'go.mod') {
 			continue;
 		}
 		if (fs.statSync(path.join(srcDir, f)).mtimeMs > binMtime) {

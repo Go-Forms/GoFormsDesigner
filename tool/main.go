@@ -8,10 +8,12 @@
 // Usage:
 //
 //	goformsdesigner parse <designer.go>
+//	goformsdesigner plan <designer.go>    (returns edits without touching the project)
 //	goformsdesigner apply <designer.go>   (ops JSON array on stdin)
 //	goformsdesigner ensure-handler <designer.go> <receiverType> <recvVar> <method> [paramType|none]
 //	goformsdesigner tidy <designer.go>
 //	goformsdesigner theme-parse <name-styles.go>
+//	goformsdesigner theme-plan <name-styles.go>  (returns edits without touching the project)
 //	goformsdesigner theme-apply <name-styles.go>   (ops JSON array on stdin)
 //	goformsdesigner set-startup <main.go> <designer.go>
 //	goformsdesigner project-controls <file-or-dir-in-module>
@@ -29,20 +31,30 @@ import (
 
 func main() {
 	if len(os.Args) < 2 {
-		stderrf("usage: goformsdesigner parse|apply|tidy|theme-parse|theme-apply|ensure-handler|set-startup|project-controls|project-types|catalog|categories ...")
+		stderrf("usage: goformsdesigner session|parse|plan|apply|tidy|theme-parse|theme-plan|theme-apply|ensure-handler|set-startup|project-controls|project-types|catalog|categories ...")
 		os.Exit(2)
 	}
 
 	var err error
 	switch os.Args[1] {
+	case "session":
+		if len(os.Args) != 3 {
+			err = errUsage("session <designer.go>")
+		} else {
+			err = serveForm(os.Args[2], os.Stdin, os.Stdout)
+		}
 	case "parse":
 		err = cmdParse(os.Args[2:])
+	case "plan":
+		err = cmdPlan(os.Args[2:])
 	case "apply":
 		err = cmdApply(os.Args[2:])
 	case "tidy":
 		err = cmdTidy(os.Args[2:])
 	case "theme-parse":
 		err = cmdThemeParse(os.Args[2:])
+	case "theme-plan":
+		err = cmdThemePlan(os.Args[2:])
 	case "theme-apply":
 		err = cmdThemeApply(os.Args[2:])
 	case "ensure-handler":
@@ -90,20 +102,14 @@ func cmdApply(args []string) error {
 	if err := json.Unmarshal(raw, &ops); err != nil {
 		return err
 	}
-	model, err := applyOps(args[0], ops)
+	plan, err := planAction(args[0], actionRequest{Ops: ops}, true)
 	if err != nil {
 		return err
 	}
-	// Tidy after every batch, so the litter an edit creates - a superseded
-	// setter, a re-wired event's old Handle line - never survives the edit
-	// that created it. Best-effort: an un-tidyable file is still a file the
-	// user successfully edited (see tidyIfNeeded).
-	if res := tidyIfNeeded(args[0]); res.Changed {
-		if fresh, err := parseFile(args[0]); err == nil {
-			model = fresh.model
-		}
+	if err := commitChanges(plan.Changes); err != nil {
+		return err
 	}
-	return printJSON(model)
+	return printJSON(plan.Model)
 }
 
 // cmdTidy is the same cleanup on demand, for the "GoForms: Tidy Designer
@@ -161,6 +167,21 @@ func cmdThemeParse(args []string) error {
 	return printJSON(r.model)
 }
 
+func cmdThemePlan(args []string) error {
+	if len(args) != 1 {
+		return errUsage("theme-plan <name-styles.go> (ops JSON array on stdin)")
+	}
+	var ops []ThemeOp
+	if err := json.NewDecoder(os.Stdin).Decode(&ops); err != nil {
+		return err
+	}
+	plan, err := planTheme(args[0], ops)
+	if err != nil {
+		return err
+	}
+	return printJSON(plan)
+}
+
 func cmdThemeApply(args []string) error {
 	if len(args) != 1 {
 		return errUsage("theme-apply <name-styles.go> (ops JSON array on stdin)")
@@ -188,6 +209,10 @@ func cmdThemeApply(args []string) error {
 // the webview needs no second source of truth for what a control can raise
 // or what argument type a generated handler must take.
 func cmdCatalog() error {
+	return printJSON(editorCatalog())
+}
+
+func editorCatalog() map[string]*ControlDesc {
 	out := make(map[string]*ControlDesc, len(catalog))
 	for name, desc := range catalog {
 		out[name] = mergedDesc(name, desc)
@@ -210,7 +235,7 @@ func cmdCatalog() error {
 	form.Descriptions = descriptionsFor("Form", propNames(&form), form.Events)
 	out["Form"] = &form
 
-	return printJSON(out)
+	return out
 }
 
 // mergedDesc is a type as the webview gets it: with the inherited

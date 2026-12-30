@@ -129,6 +129,10 @@ func parseThemeFile(path string) (*themeParseResult, error) {
 	if err != nil {
 		return nil, fmt.Errorf("read %s: %w", path, err)
 	}
+	return parseThemeSource(path, src)
+}
+
+func parseThemeSource(path string, src []byte) (*themeParseResult, error) {
 	fset := token.NewFileSet()
 	f, err := parser.ParseFile(fset, path, src, parser.ParseComments)
 	if err != nil {
@@ -327,49 +331,56 @@ func colorExpr(pkg, hex string) (string, error) {
 //
 // The batch is atomic: if any op fails, the file is left exactly as it was.
 func applyThemeOps(path string, ops []ThemeOp) (*ThemeModel, error) {
-	original, err := os.ReadFile(path)
+	plan, err := planTheme(path, ops)
 	if err != nil {
-		return nil, fmt.Errorf("read %s: %w", path, err)
+		return nil, err
 	}
-	restore := func(cause error) (*ThemeModel, error) {
-		if wErr := os.WriteFile(path, original, 0o644); wErr != nil {
-			return nil, fmt.Errorf("%w (and restoring %s failed: %v)", cause, path, wErr)
-		}
-		return nil, cause
+	if err := commitChanges(plan.Changes); err != nil {
+		return nil, err
 	}
+	return plan.Model, nil
+}
 
+type themePlan struct {
+	Model   *ThemeModel    `json:"model"`
+	Changes []sourceChange `json:"changes"`
+}
+
+// planTheme shares the same preflight/undo path as form edits. It can fail
+// at any point without writing a partial theme to a live project.
+func planTheme(path string, ops []ThemeOp) (*themePlan, error) {
+	batch := sourceBatch{}
+	src, err := batch.open(path, false)
+	if err != nil {
+		return nil, err
+	}
+	r, err := parseThemeSource(path, []byte(src.After))
+	if err != nil {
+		return nil, err
+	}
 	for i, op := range ops {
-		// Re-parsed per op, like applyOps: the second op has to see what the
-		// first inserted, and needs offsets that account for its text.
-		r, err := parseThemeFile(path)
-		if err != nil {
-			return restore(err)
-		}
 		edits, err := planThemeOp(r, op)
 		if err != nil {
-			return restore(fmt.Errorf("op %d (%q on %q): %w", i, op.Op, op.Field, err))
+			return nil, fmt.Errorf("op %d (%q on %q): %w", i, op.Op, op.Field, err)
 		}
 		if len(edits) == 0 {
 			continue
 		}
 		buf, err := spliceEdits(r.src, edits)
 		if err != nil {
-			return restore(fmt.Errorf("op %d (%q on %q): %w", i, op.Op, op.Field, err))
+			return nil, fmt.Errorf("op %d: %w", i, err)
 		}
 		formatted, err := format.Source(buf)
 		if err != nil {
-			return restore(fmt.Errorf("op %d (%q on %q) would leave %s unparseable: %w", i, op.Op, op.Field, path, err))
+			return nil, fmt.Errorf("op %d (%q on %q) would leave %s unparseable: %w", i, op.Op, op.Field, path, err)
 		}
-		if err := os.WriteFile(path, formatted, 0o644); err != nil {
-			return restore(fmt.Errorf("write %s: %w", path, err))
+		src.After = string(formatted)
+		r, err = parseThemeSource(path, formatted)
+		if err != nil {
+			return nil, err
 		}
 	}
-
-	fresh, err := parseThemeFile(path)
-	if err != nil {
-		return restore(fmt.Errorf("re-parse after apply: %w", err))
-	}
-	return fresh.model, nil
+	return &themePlan{Model: r.model, Changes: batch.changes()}, nil
 }
 
 func planThemeOp(r *themeParseResult, op ThemeOp) ([]edit, error) {
@@ -385,7 +396,23 @@ func planThemeOp(r *themeParseResult, op ThemeOp) ([]edit, error) {
 		}
 		// The whole line goes, so the literal does not keep a blank where the
 		// field was.
-		return addLineDelete(nil, r.src, offset(r.fset, kv.Pos()), offset(r.fset, kv.End())), nil
+		if !r.readField(fd).Editable {
+			return nil, fmt.Errorf("%s holds an expression, edit it in the file", fd.Name)
+		}
+		// In a compact literal an entire line can include other properties
+		// or even the return statement. Remove only this field and its comma.
+		start, end := offset(r.fset, kv.Pos()), offset(r.fset, kv.End())
+		for end < len(r.src) && (r.src[end] == ' ' || r.src[end] == '\t') {
+			end++
+		}
+		if end < len(r.src) && r.src[end] == ',' {
+			end++
+		}
+		ls, le := wholeLines(r.src, start, end)
+		if len(bytes.TrimSpace(r.src[ls:start])) == 0 && len(bytes.TrimSpace(r.src[end:le])) == 0 {
+			start, end = ls, le
+		}
+		return []edit{{start, end, ""}}, nil
 	}
 	if op.Op != "set" {
 		return nil, fmt.Errorf("unknown op %q", op.Op)

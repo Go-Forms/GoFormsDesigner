@@ -8,38 +8,35 @@
 //
 // New projects get the file from templates/common. This is for the ones that
 // already exist, and for a project whose launch.json someone else wrote.
+import * as path from 'path';
 import * as vscode from 'vscode';
+import { tr } from './i18n';
 import { resolveProject } from './build';
 
-/** The configurations a GoForms project wants. Kept here rather than only in
- * the template so an existing project can be brought up to date, and so the
- * two can be compared by name. */
-function configurations(): Record<string, unknown>[] {
+// Use the relative module path in workspaces with several projects. Both
+// localized names refer to the same entry even after switching languages.
+function configurations(root: vscode.Uri) {
+	const workspace = vscode.workspace.getWorkspaceFolder(root)!;
+	const relative = path.relative(workspace.uri.fsPath, root.fsPath).split(path.sep).join('/');
+	const program = '${workspaceFolder}' + (relative ? '/' + relative : '');
+	const suffix = relative ? ' · ' + relative : '';
 	return [
-		{
-			name: 'GoForms: debug',
-			type: 'go',
-			request: 'launch',
-			mode: 'debug',
-			program: '${workspaceFolder}',
-			cwd: '${workspaceFolder}',
-		},
-		{
-			name: 'GoForms: run',
-			type: 'go',
-			request: 'launch',
-			mode: 'debug',
-			program: '${workspaceFolder}',
-			cwd: '${workspaceFolder}',
-			noDebug: true,
-		},
-	];
+		['GoForms: Отладка', 'GoForms: debug'],
+		['GoForms: Запуск без отладки', 'GoForms: run'],
+	].map(([ru, en], index) => {
+		const config: vscode.DebugConfiguration = {
+			name: tr(ru, en) + suffix, type: 'go', request: 'launch', mode: 'debug', program, cwd: program,
+			...(index === 1 ? { noDebug: true } : {}),
+		};
+		return { config, matches: (entry: Record<string, unknown>) =>
+			entry.name === en + suffix || entry.name === ru + suffix };
+	});
 }
 
 export function registerDebugCommands(context: vscode.ExtensionContext): void {
 	context.subscriptions.push(
-		vscode.commands.registerCommand('goforms.addDebugConfig', () => addDebugConfig()),
-		vscode.commands.registerCommand('goforms.debug', () => startDebugging())
+		vscode.commands.registerCommand('goforms.addDebugConfig', (uri?: vscode.Uri) => addDebugConfig(uri)),
+		vscode.commands.registerCommand('goforms.debug', (uri?: vscode.Uri) => startDebugging(uri))
 	);
 }
 
@@ -49,39 +46,35 @@ export function registerDebugCommands(context: vscode.ExtensionContext): void {
  * VS Code creates or merges launch.json itself - including keeping whatever
  * comments and other configurations are already in it, which a rewrite here
  * would throw away. */
-async function addDebugConfig(): Promise<void> {
-	const folder = await debugFolder();
+async function addDebugConfig(uri?: vscode.Uri): Promise<void> {
+	const folder = await debugFolder(uri);
 	if (!folder) {
 		return;
 	}
 
 	const launch = vscode.workspace.getConfiguration('launch', folder);
 	const existing = launch.get<Record<string, unknown>[]>('configurations') ?? [];
-	const wanted = configurations();
-	const missing = wanted.filter((w) => !existing.some((e) => e.name === w.name));
+	const missing = configurations(folder).filter(({ matches }) => !existing.some(matches)).map(({ config }) => config);
 
 	if (missing.length === 0) {
-		vscode.window.showInformationMessage('GoForms: this project already has its debug configurations. Press F5.');
+		vscode.window.showInformationMessage(tr('Отладка уже настроена. Для запуска нажмите F5.', 'GoForms: this project already has its debug configurations. Press F5.'));
 		return;
 	}
 
 	try {
 		await launch.update('configurations', [...existing, ...missing], vscode.ConfigurationTarget.WorkspaceFolder);
 	} catch (err) {
-		vscode.window.showErrorMessage(`GoForms: could not write the debug configuration - ${(err as Error).message}`);
+		vscode.window.showErrorMessage(tr(`Не удалось сохранить параметры отладки. ${(err as Error).message}`, `GoForms: could not write the debug configuration - ${(err as Error).message}`));
 		return;
 	}
 	await warnIfNoGoExtension();
 	vscode.window.showInformationMessage(
-		`GoForms: added ${missing.map((m) => m.name).join(' and ')} to launch.json. F5 now debugs this project.`
+		tr(`Теперь для отладки можно нажать F5. В launch.json добавлены конфигурации ${missing.map(m => m.name).join(', ')}.`, `GoForms: added ${missing.map((m) => m.name).join(' and ')} to launch.json. F5 now debugs this project.`)
 	);
 }
 
-/** Starts a debug session, adding the configuration first if the project has
- * none. "Debug" that answers by writing a config file and stopping would be a
- * command that does not do what it says. */
-async function startDebugging(): Promise<void> {
-	const folder = await debugFolder();
+async function startDebugging(uri?: vscode.Uri): Promise<void> {
+	const folder = await debugFolder(uri);
 	if (!folder) {
 		return;
 	}
@@ -91,19 +84,14 @@ async function startDebugging(): Promise<void> {
 
 	const launch = vscode.workspace.getConfiguration('launch', folder);
 	const existing = launch.get<Record<string, unknown>[]>('configurations') ?? [];
-	if (!existing.some((e) => e.name === 'GoForms: debug')) {
-		// Start from the configuration rather than the file: a project opened
-		// straight from a template already has one, and one that does not can
-		// be debugged without writing anything at all.
-		await vscode.debug.startDebugging(vscode.workspace.getWorkspaceFolder(folder), configurations()[0] as vscode.DebugConfiguration);
-		return;
-	}
-	await vscode.debug.startDebugging(vscode.workspace.getWorkspaceFolder(folder), 'GoForms: debug');
+	const { matches, config } = configurations(folder)[0];
+	const saved = existing.find(matches);
+	await vscode.debug.startDebugging(vscode.workspace.getWorkspaceFolder(folder), saved ? String(saved.name) : config);
 }
 
 /** The workspace folder to debug: the one holding the project's go.mod. */
-async function debugFolder(): Promise<vscode.Uri | undefined> {
-	const project = await resolveProject();
+async function debugFolder(target?: vscode.Uri): Promise<vscode.Uri | undefined> {
+	const project = await resolveProject(target);
 	if (!project) {
 		return undefined;
 	}
@@ -112,7 +100,7 @@ async function debugFolder(): Promise<vscode.Uri | undefined> {
 		// A launch configuration is stored per workspace folder; a project
 		// reached from outside the open folders has nowhere to put one.
 		vscode.window.showErrorMessage(
-			`GoForms: ${project.name} is not inside an open folder, so there is nowhere to store a debug configuration. Open its folder first.`
+			tr(`Сначала откройте папку проекта ${project.name} в VS Code.`, `GoForms: ${project.name} is not inside an open folder, so there is nowhere to store a debug configuration. Open its folder first.`)
 		);
 		return undefined;
 	}
@@ -127,13 +115,13 @@ async function warnIfNoGoExtension(): Promise<boolean> {
 		return true;
 	}
 	const choice = await vscode.window.showWarningMessage(
-		'GoForms: debugging needs the Go extension (golang.go), which provides the debugger itself. It is not installed.',
-		'Install it',
-		'Continue anyway'
+		tr('Для отладки установите расширение Go (golang.go).', 'GoForms: debugging needs the Go extension (golang.go), which provides the debugger itself. It is not installed.'),
+		tr('Найти расширение', 'Install it'),
+		tr('Продолжить', 'Continue anyway')
 	);
-	if (choice === 'Install it') {
+	if (choice === tr('Найти расширение', 'Install it')) {
 		await vscode.commands.executeCommand('workbench.extensions.search', 'golang.go');
 		return false;
 	}
-	return choice === 'Continue anyway';
+	return choice === tr('Продолжить', 'Continue anyway');
 }

@@ -4,8 +4,6 @@ import (
 	"fmt"
 	"time"
 
-	"fyne.io/fyne/v2"
-
 	"github.com/Go-Forms/GoForms"
 	aboutform "{{MODULE}}/Forms/AboutForm"
 )
@@ -14,6 +12,7 @@ import (
 // handlers and business logic. Layout lives in MainForm-designer.go.
 
 func (mf *MainForm) MainForm_Load(sender any, e goforms.EventArgs) {
+	mf.progressValue = 30
 	mf.clock.Start()
 }
 
@@ -38,18 +37,11 @@ func (mf *MainForm) btnGreet_Click(sender any, e goforms.MouseEventArgs) {
 // trigger it - the About button (MouseEventArgs) and the Help > About menu
 // item (EventArgs) - and their handler signatures differ.
 func (mf *MainForm) showAbout() {
-	// ShowDialog blocks, so it must run off the UI goroutine (see the
-	// warning on Form.ShowDialog). We hop back onto the UI thread via
-	// fyne.Do once it returns.
-	go func() {
-		about := aboutform.NewAboutForm()
-		result := about.ShowDialog()
-		fyne.Do(func() {
-			if result == goforms.DialogOK {
-				mf.lblGreeting.SetText("Thanks for checking GoForms out!")
-			}
-		})
-	}()
+	aboutform.NewAboutForm().ShowDialogAsync(func(result goforms.DialogResult) {
+		if result == goforms.DialogOK {
+			mf.lblGreeting.SetText("Thanks for checking GoForms out!")
+		}
+	})
 }
 
 func (mf *MainForm) btnAbout_Click(sender any, e goforms.MouseEventArgs) {

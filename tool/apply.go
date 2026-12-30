@@ -1,11 +1,8 @@
 package main
 
 import (
-	"bytes"
 	"fmt"
-	"go/format"
 	"go/token"
-	"os"
 	"sort"
 	"strconv"
 	"strings"
@@ -18,105 +15,16 @@ type edit struct {
 	text       string
 }
 
-// applyOps applies every op to path in order and returns the freshly
-// re-parsed model.
-//
-// Each op is planned against a *fresh* parse of the file rather than all of
-// them against one initial parse. That is what makes a batch like
-// [add gridOrders, setItems gridOrders] work: the second op needs to see the
-// control the first one created, and it needs byte offsets that account for
-// the text the first one inserted. Planning everything up front could only
-// ever handle ops that touch disjoint, already-existing regions.
-//
-// The whole batch is atomic: if any op fails to plan or apply, the file is
-// restored to exactly what it was before the call.
+// applyOps is the CLI and test entry point without the optional cleanup pass.
 func applyOps(path string, ops []Op) (*FormModel, error) {
-	original, err := os.ReadFile(path)
+	plan, err := planAction(path, actionRequest{Ops: ops}, false)
 	if err != nil {
-		return nil, fmt.Errorf("read %s: %w", path, err)
+		return nil, err
 	}
-
-	rollback := func(cause error) (*FormModel, error) {
-		if wErr := os.WriteFile(path, original, 0o644); wErr != nil {
-			return nil, fmt.Errorf("%w (and restoring %s failed: %v)", cause, path, wErr)
-		}
-		return nil, cause
+	if err := commitChanges(plan.Changes); err != nil {
+		return nil, err
 	}
-
-	for i, op := range ops {
-		r, err := parseFile(path)
-		if err != nil {
-			return rollback(err)
-		}
-		edits, err := planOp(r, op)
-		if err != nil {
-			return rollback(fmt.Errorf("op %d (%q on %q): %w", i, op.Op, op.ID, err))
-		}
-		buf, err := spliceEdits(r.src, edits)
-		if err != nil {
-			return rollback(fmt.Errorf("op %d (%q on %q): %w", i, op.Op, op.ID, err))
-		}
-		if err := os.WriteFile(path, buf, 0o644); err != nil {
-			return rollback(fmt.Errorf("write %s: %w", path, err))
-		}
-
-		// A rename also touches the hand-written counterpart file, which is
-		// outside the edit model - do it once the designer file is written
-		// so both halves move together.
-		if op.Op == "rename" {
-			if pc, ok := r.controls[op.ID]; ok {
-				renames := renamedHandlers(pc, op.ID, op.Value)
-				if err := renameInPairedFile(path, r.model.ReceiverType, op.ID, op.Value, renames); err != nil {
-					return rollback(fmt.Errorf("op %d (rename %q): %w", i, op.ID, err))
-				}
-			}
-		}
-	}
-
-	// Put every block back after its parent's before anything else looks at
-	// the file. An op is a local splice - "add" appends at the end of the
-	// method, "setParent" rewrites one AddControl line - so neither can tell
-	// that a control has just been moved into a container declared below it,
-	// which is a nil dereference at form load (see reorder.go).
-	if _, err := reorderFile(path); err != nil {
-		return rollback(err)
-	}
-	if err := pruneImports(path); err != nil {
-		return rollback(err)
-	}
-
-	// gofmt once the whole batch is in. An op is a text splice, so it has no
-	// idea that inserting `comboBox1 *goforms.ComboBox` has just widened the
-	// struct's alignment column; without this the file drifts a little
-	// further out of gofmt shape with every control the user drops.
-	if err := gofmtFile(path); err != nil {
-		return rollback(err)
-	}
-
-	fresh, err := parseFile(path)
-	if err != nil {
-		return rollback(fmt.Errorf("re-parse after apply: %w", err))
-	}
-	return fresh.model, nil
-}
-
-// gofmtFile rewrites path in gofmt form, leaving it alone if it is already
-// formatted or if it does not parse - a file we cannot format is a file the
-// caller is about to fail on anyway, and mangling it here would only hide
-// the real error.
-func gofmtFile(path string) error {
-	src, err := os.ReadFile(path)
-	if err != nil {
-		return fmt.Errorf("read %s: %w", path, err)
-	}
-	formatted, err := format.Source(src)
-	if err != nil || bytes.Equal(formatted, src) {
-		return nil
-	}
-	if err := os.WriteFile(path, formatted, 0o644); err != nil {
-		return fmt.Errorf("write %s: %w", path, err)
-	}
-	return nil
+	return plan.Model, nil
 }
 
 // spliceEdits applies one op's edits to src, working from the end of the
@@ -151,6 +59,9 @@ func planOp(r *parseResult, op Op) ([]edit, error) {
 	case "setColumns":
 		return planSetColumns(r, op)
 	case "setProp":
+		if op.ID == "" && refKind(kindOf(formDesc, op.Prop)) != "" {
+			return planFormReference(r, op)
+		}
 		if isImageProp(r, op) {
 			return planImageOp(r, op, op.Value)
 		}
@@ -461,6 +372,40 @@ func singularLabel(label string) string {
 	return strings.TrimSuffix(label, "s")
 }
 
+// Place a form reference after all controls. A replacement can point to
+// a button created later, so rewriting an old argument in place is unsafe.
+func planFormReference(r *parseResult, op Op) ([]edit, error) {
+	refType := refKind(kindOf(formDesc, op.Prop))
+	if err := checkRef(r, op.Prop, refType, op.Value); err != nil {
+		return nil, err
+	}
+	setter, ok := setterForProp(formDesc, op.Prop)
+	if !ok {
+		return nil, fmt.Errorf("unknown form reference %q", op.Prop)
+	}
+	pc := r.controls[op.Value]
+	if arg := r.form.singleArgs[op.Prop]; arg != nil && arg.Pos() > pc.end() {
+		return []edit{{offset(r.fset, arg.Pos()), offset(r.fset, arg.End()), r.model.RecvVar + "." + op.Value}}, nil
+	}
+	var edits []edit
+	if _, exists := r.form.setterStmts[op.Prop]; exists {
+		if r.form.singleArgs[op.Prop] == nil {
+			return nil, fmt.Errorf("edit the custom %s expression in code", setter)
+		}
+		remove, err := planResetProp(r, op)
+		if err != nil {
+			return nil, err
+		}
+		if remove != nil {
+			edits = append(edits, *remove)
+		}
+	}
+	at := r.model.InitRange.End
+	recv := r.model.RecvVar
+	stmt := fmt.Sprintf("\t%s.%s(%s.%s)\n", recv, setter, recv, op.Value)
+	return append(edits, edit{at, at, stmt}), nil
+}
+
 // planFormProp sets one of the Form's own properties. It is reached by a
 // "setProp" with an empty ID - the same way "setForm" addresses the form -
 // because the Form is not a control and has no ID to name.
@@ -680,6 +625,9 @@ func planResetProp(r *parseResult, op Op) (*edit, error) {
 	var rng ByteRangeTok
 	var found bool
 	if op.ID == "" {
+		if refKind(kindOf(formDesc, op.Prop)) != "" && r.form.singleArgs[op.Prop] == nil {
+			return nil, nil
+		}
 		if rng, found = r.form.callStmts[op.Prop]; !found {
 			rng, found = r.form.setterStmts[op.Prop]
 		}
@@ -1137,6 +1085,16 @@ func planRemove(r *parseResult, op Op) ([]edit, error) {
 		edits = appendControlDeletes(edits, r, pc)
 		if pc.imageVar != "" {
 			edits = appendEmbedDelete(edits, r, pc.imageVar)
+		}
+	}
+	// Form-level references have no control owner. Remove only the
+	// canonical setter that points at a deleted button.
+	for prop, ref := range r.model.FormProps {
+		if !doomed[ref] || refKind(kindOf(formDesc, prop)) == "" {
+			continue
+		}
+		if rng, ok := r.form.setterStmts[prop]; ok {
+			edits = addLineDelete(edits, r.src, offset(r.fset, rng.Start), offset(r.fset, rng.End))
 		}
 	}
 	// The lines in other controls' blocks that name one of these - a

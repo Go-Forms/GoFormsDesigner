@@ -328,3 +328,41 @@ test('starting a resize also selects the form', () => {
 	assert.match(panelText(dom), /Form · MainForm/);
 	dom.docDispatch('mouseup', {});
 });
+
+function selectButton(dom) {
+	const ctrl = dom.el('form-canvas').querySelector('.ctrl');
+	ctrl.dispatch('mousedown', { clientX: 11, clientY: 11, target: ctrl, button: 0 });
+	dom.docDispatch('mouseup', {});
+	return ctrl;
+}
+
+test('the selected button has eight handles, with a single commit on release', () => {
+	const dom = boot();
+	const ctrl = selectButton(dom);
+	const canvas = dom.el('form-canvas');
+	assert.equal(canvas.querySelectorAll('.resize-handle').length, 8);
+	canvas.querySelector('.grip-nw').dispatch('mousedown', { clientX: 10, clientY: 10 });
+	dom.docDispatch('mousemove', { clientX: 19, clientY: 15, altKey: true });
+	assert.equal(ctrl.style.left, '19px');
+	assert.equal(ctrl.style.height, '25px');
+	assert.ok(!dom.posted.some(m => m.type === 'apply'));
+	dom.docDispatch('mouseup', {});
+	assert.deepEqual(dom.posted.flatMap(m => m.ops || []), [{ op: 'setBounds', id: 'btn1', x: 19, y: 15, w: 81, h: 25 }]);
+});
+
+test('Escape during move or resize restores the preview and leaves the source alone', () => {
+	for (const which of ['.grip-nw', '.ctrl', '.form-grip-corner']) {
+		const dom = boot();
+		const ctrl = selectButton(dom);
+		const canvas = dom.el('form-canvas');
+		canvas.querySelector(which).dispatch('mousedown', { clientX: 100, clientY: 100, button: 0 });
+		dom.docDispatch('mousemove', { clientX: 113, clientY: 114 });
+		dom.keydown({ key: 'Escape' });
+		dom.docDispatch('mouseup', {});
+		assert.equal(ctrl.style.left, '10px');
+		assert.equal(ctrl.style.height, '30px');
+		assert.equal(canvas.style.width, '800px');
+		assert.equal(dom.docListenerCount('mousemove'), 0);
+		assert.ok(!dom.posted.some(m => m.type === 'apply'));
+	}
+});

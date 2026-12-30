@@ -305,3 +305,29 @@ func TestThemeModelMarshals(t *testing.T) {
 		t.Fatalf("fields lost in transit: %d vs %d", len(back.Fields), len(m.Fields))
 	}
 }
+
+func TestThemePlanKeepsSourceUntilCommit(t *testing.T) {
+	const input = "package main\nfunc Theme() gf.Theme { return gf.Theme{Dark:true, Padding:6, Name:\"Пример\"} }\n"
+	file := writeStyles(t, input)
+	result, err := planTheme(file, []ThemeOp{{Op: "unset", Field: "Padding"}, {Op: "set", Field: "Primary", Color: "#ff006688"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := os.ReadFile(file); string(got) != input {
+		t.Fatal("planning wrote the file")
+	}
+	if len(result.Changes) != 1 || *result.Changes[0].Before != input {
+		t.Fatal("missing source snapshot")
+	}
+	if field(t, result.Model, "Padding").Set || field(t, result.Model, "Name").Text != "Пример" ||
+		!field(t, result.Model, "Dark").Bool || field(t, result.Model, "Primary").Color != "#ff006688" {
+		t.Fatalf("plan lost adjacent fields: %s", result.Changes[0].After)
+	}
+}
+
+func TestThemeUnsetRefusesToDropExpression(t *testing.T) {
+	file := writeStyles(t, "package main\nvar theme = gf.Theme{Primary: brandColor}\n")
+	if _, err := planTheme(file, []ThemeOp{{Op: "unset", Field: "Primary"}}); err == nil {
+		t.Fatal("dropped expression")
+	}
+}

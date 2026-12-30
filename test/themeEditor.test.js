@@ -10,7 +10,16 @@ const assert = require('node:assert');
 const { test } = require('node:test');
 const path = require('node:path');
 
-const { install } = require('../testlib/domShim');
+const shim = require('../testlib/domShim');
+function install() {
+	const dom = shim.install();
+	for (const id of ['theme-tools', 'toast-stack']) {
+		const host = dom.document.createElement('div');
+		host.id = id;
+		dom.document.body.appendChild(host);
+	}
+	return dom;
+}
 
 /** themeModel mirrors tool/theme.go's ThemeModel. Only the fields a test
  * needs are set; the rest arrive unset, which is their real default state. */
@@ -196,4 +205,36 @@ test('a parse error is explained rather than left blank', () => {
 
 	const text = dom.el('fields').descendants.map((e) => e.textContent).join(' ');
 	assert.match(text, /goforms\.Theme/);
+});
+
+test('theme localization changes labels, not Go fields or user text', () => {
+	const dom = boot(themeModel({ Name: { set: true, text: 'MyTheme' } }));
+	dom.send({ type: 'language', language: 'ru' });
+	assert.ok(row(dom, 'Тёмная тема'));
+	assert.equal(dom.el('theme-Name').value, 'MyTheme');
+	dom.el('theme-Dark').checked = true;
+	dom.el('theme-Dark').dispatch('change', {});
+	assert.deepEqual(ops(dom), [{ op: 'set', field: 'Dark', bool: true }]);
+	dom.el('theme-language').dispatch('click', {});
+	assert.deepEqual(dom.posted.at(-1), { type: 'language', language: 'en' });
+});
+
+test('pick a colour without losing opacity or turning a zero metric into undefined', () => {
+	const dom = boot(themeModel({ Primary: { set: true, color: '#00447755' }, Padding: { set: true } }));
+	assert.equal(dom.el('theme-Padding').value, '0');
+	const input = dom.el('theme-Primary');
+	input.value = '#112233';
+	input.dispatch('change', {});
+	assert.equal(ops(dom)[0].color, '#11223355');
+});
+
+test('theme history respects native text editing and Russian keyboard layout', () => {
+	const dom = boot();
+	dom.send({ type: 'model', model: themeModel(), canUndo: true, canRedo: true });
+	dom.keydown({ key: 'я', code: 'KeyZ', ctrlKey: true, target: dom.el('theme-Name') });
+	assert.equal(dom.posted.at(-1).type, 'ready');
+	dom.keydown({ key: 'я', code: 'KeyZ', ctrlKey: true });
+	assert.equal(dom.posted.at(-1).type, 'undo');
+	dom.el('theme-redo').dispatch('click', {});
+	assert.equal(dom.posted.at(-1).type, 'redo');
 });

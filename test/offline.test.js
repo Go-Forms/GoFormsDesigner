@@ -51,7 +51,8 @@ test('nothing loaded at runtime comes off the network', () => {
 			}
 			const text = fs.readFileSync(file, 'utf8');
 			for (const m of text.matchAll(/\bhttps?:\/\/[^\s"'`)<>]+/g)) {
-				if (!allowed.test(m[0])) {
+				// The SVG namespace passed to createElementNS is an identifier, never fetched.
+				if (m[0] !== 'http://www.w3.org/2000/svg' && !allowed.test(m[0])) {
 					offenders.push(`${path.relative(root, file)}: ${m[0]}`);
 				}
 			}

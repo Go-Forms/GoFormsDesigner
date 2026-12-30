@@ -1,52 +1,32 @@
 {
-  "//": [
-    "Snippets for GoForms, for the half of the work the canvas is not for:",
-    "typing a control into initializeComponent by hand, writing a handler, or",
-    "raising a dialog in code the designer never touches.",
-    "",
-    "Every control snippet writes the three lines a control needs - construct,",
-    "place, add - because a control that is constructed and never added is the",
-    "mistake that produces a form with nothing on it. Each ends with the",
-    "AddControl call as the last tab stop, so retargeting it at a container is",
-    "one edit away.",
-    "",
-    "The prefixes are gf<thing>, which is short enough to type and does not",
-    "collide with Go's own keywords or with gopls' completions."
-  ],
   "Form (designer half)": {
     "prefix": "gfform",
-    "description": "A whole designer file: the struct, the constructor and initializeComponent",
+    "description": "Файл макета формы · Form, constructor and layout",
     "body": [
       "package ${1:mainform}",
       "",
       "import goforms \"github.com/Go-Forms/GoForms\"",
       "",
-      "// ${2:MainForm}-designer.go is the generated-looking half of the WinForms-style",
-      "// partial-class split: field declarations and initializeComponent() live",
-      "// here. Hand-written logic and event handler bodies belong in ${2:MainForm}.go.",
       "type ${2:MainForm} struct {",
       "\t*goforms.Form",
       "\t$3",
       "}",
       "",
-      "// New${2:MainForm} mirrors \"new ${2:MainForm}()\" - allocate, then initializeComponent.",
       "func New${2:MainForm}() *${2:MainForm} {",
-      "\tf := &${2:MainForm}{Form: goforms.NewForm(\"${4:Title}\", ${5:800}, ${6:600})}",
-      "\tf.initializeComponent()",
-      "\treturn f",
+      "\t${7:mf} := &${2:MainForm}{Form: goforms.NewForm(\"${4:Title}\", ${5:800}, ${6:600})}",
+      "\t${7:mf}.initializeComponent()",
+      "\treturn ${7:mf}",
       "}",
       "",
-      "// initializeComponent mirrors the WinForms designer's InitializeComponent():",
-      "// pure layout, no business logic.",
-      "func (f *${2:MainForm}) initializeComponent() {",
-      "\tf.SetClientSize(${5:800}, ${6:600})",
+      "func (${7:mf} *${2:MainForm}) initializeComponent() {",
+      "\t${7:mf}.SetClientSize(${5:800}, ${6:600})",
       "\t$0",
       "}"
     ]
   },
   "Application entry point": {
     "prefix": "gfmain",
-    "description": "main() that creates the application and runs the first form",
+    "description": "Точка входа приложения · Application entry point",
     "body": [
       "package main",
       "",
@@ -64,190 +44,186 @@
   },
   "Event handler": {
     "prefix": "gfhandler",
-    "description": "A handler with the (sender, e) signature the events use",
+    "description": "Метод обработчика события · Event handler method",
     "body": [
-      "func (f *${1:MainForm}) ${2:btnOK}_${3|Click,DoubleClick,MouseDown,MouseUp,MouseEnter,MouseLeave,GotFocus,LostFocus|}(sender any, e goforms.${4|MouseEventArgs,EventArgs,KeyEventArgs|}) {",
+      "func (${5:mf} *${1:MainForm}) ${2:btnOK}_${3|Click,DoubleClick,MouseDown,MouseUp,MouseEnter,MouseLeave,GotFocus,LostFocus|}(sender any, e goforms.${4|MouseEventArgs,EventArgs,KeyEventArgs|}) {",
       "\t$0",
       "}"
     ]
   },
   "Wire an event": {
     "prefix": "gfwire",
-    "description": "Attach a handler, the += of the framework",
-    "body": "f.${1:btnOK}.${2|Click,DoubleClick,MouseDown,MouseUp,KeyDown,TextChanged,CheckedChanged,SelectedIndexChanged,ValueChanged|}.Handle(f.${1:btnOK}_${2:Click})$0"
+    "description": "Назначить готовый обработчик · Connect an existing handler",
+    "body": "${3:mf}.${1:btnOK}.${2|Click,DoubleClick,MouseDown,MouseUp,KeyDown,TextChanged,CheckedChanged,SelectedIndexChanged,ValueChanged|}.Handle(${3:mf}.${1:btnOK}_$2)$0"
   },
   "Button": {
     "prefix": "gfbutton",
-    "description": "Button: construct, place, wire and add",
+    "description": "Кнопка с обработчиком · Button and Click handler",
     "body": [
-      "f.${1:btnOK} = goforms.NewButton(\"${2:OK}\")",
-      "f.${1:btnOK}.SetBounds(${3:16}, ${4:16}, ${5:100}, ${6:32})",
-      "f.${1:btnOK}.Click.Handle(f.${1:btnOK}_Click)",
-      "f.${7:AddControl}(f.${1:btnOK})$0"
+      "${8:mf}.${1:btnOK} = goforms.NewButton(\"${2:OK}\")",
+      "${8:mf}.${1:btnOK}.SetBounds(${3:16}, ${4:16}, ${5:100}, ${6:32})",
+      "${8:mf}.${1:btnOK}.Click.Handle(${8:mf}.${1:btnOK}_Click)",
+      "${8:mf}.${7:AddControl}(${8:mf}.${1:btnOK})$0"
     ]
   },
   "Label": {
     "prefix": "gflabel",
-    "description": "Label",
+    "description": "Текстовая надпись · Text label",
     "body": [
-      "f.${1:lblName} = goforms.NewLabel(\"${2:Name:}\")",
-      "f.${1:lblName}.SetBounds(${3:16}, ${4:16}, ${5:120}, ${6:24})",
-      "f.${7:AddControl}(f.${1:lblName})$0"
+      "${8:mf}.${1:lblName} = goforms.NewLabel(\"${2:Name:}\")",
+      "${8:mf}.${1:lblName}.SetBounds(${3:16}, ${4:16}, ${5:120}, ${6:24})",
+      "${8:mf}.${7:AddControl}(${8:mf}.${1:lblName})$0"
     ]
   },
   "TextBox": {
     "prefix": "gftextbox",
-    "description": "TextBox with a placeholder",
+    "description": "Поле с подсказкой · Text box with a placeholder",
     "body": [
-      "f.${1:txtName} = goforms.NewTextBox()",
-      "f.${1:txtName}.SetBounds(${2:16}, ${3:48}, ${4:200}, ${5:30})",
-      "f.${1:txtName}.SetPlaceholder(\"${6:your name}\")",
-      "f.${7:AddControl}(f.${1:txtName})$0"
+      "${8:mf}.${1:txtName} = goforms.NewTextBox()",
+      "${8:mf}.${1:txtName}.SetBounds(${2:16}, ${3:48}, ${4:200}, ${5:30})",
+      "${8:mf}.${1:txtName}.SetPlaceholder(\"${6:your name}\")",
+      "${8:mf}.${7:AddControl}(${8:mf}.${1:txtName})$0"
     ]
   },
   "Multiline TextBox": {
     "prefix": "gftextarea",
-    "description": "Multiline TextBox",
+    "description": "Многострочное поле · Multiline text box",
     "body": [
-      "f.${1:txtNotes} = goforms.NewMultilineTextBox()",
-      "f.${1:txtNotes}.SetBounds(${2:16}, ${3:48}, ${4:300}, ${5:96})",
-      "f.${6:AddControl}(f.${1:txtNotes})$0"
+      "${7:mf}.${1:txtNotes} = goforms.NewMultilineTextBox()",
+      "${7:mf}.${1:txtNotes}.SetBounds(${2:16}, ${3:48}, ${4:300}, ${5:96})",
+      "${7:mf}.${6:AddControl}(${7:mf}.${1:txtNotes})$0"
     ]
   },
   "Password TextBox": {
     "prefix": "gfpassword",
-    "description": "TextBox with the characters masked",
+    "description": "Поле пароля · Password field",
     "body": [
-      "f.${1:txtPass} = goforms.NewPasswordTextBox()",
-      "f.${1:txtPass}.SetBounds(${2:16}, ${3:48}, ${4:200}, ${5:30})",
-      "f.${6:AddControl}(f.${1:txtPass})$0"
+      "${7:mf}.${1:txtPass} = goforms.NewPasswordTextBox()",
+      "${7:mf}.${1:txtPass}.SetBounds(${2:16}, ${3:48}, ${4:200}, ${5:30})",
+      "${7:mf}.${6:AddControl}(${7:mf}.${1:txtPass})$0"
     ]
   },
   "CheckBox": {
     "prefix": "gfcheckbox",
-    "description": "CheckBox",
+    "description": "Флажок · Check box",
     "body": [
-      "f.${1:chkAgree} = goforms.NewCheckBox(\"${2:I agree}\")",
-      "f.${1:chkAgree}.SetBounds(${3:16}, ${4:16}, ${5:200}, ${6:26})",
-      "f.${1:chkAgree}.CheckedChanged.Handle(f.${1:chkAgree}_CheckedChanged)",
-      "f.${7:AddControl}(f.${1:chkAgree})$0"
+      "${8:mf}.${1:chkAgree} = goforms.NewCheckBox(\"${2:I agree}\")",
+      "${8:mf}.${1:chkAgree}.SetBounds(${3:16}, ${4:16}, ${5:200}, ${6:26})",
+      "${8:mf}.${1:chkAgree}.CheckedChanged.Handle(${8:mf}.${1:chkAgree}_CheckedChanged)",
+      "${8:mf}.${7:AddControl}(${8:mf}.${1:chkAgree})$0"
     ]
   },
   "RadioButton group": {
     "prefix": "gfradio",
-    "description": "Three radio buttons and the group that makes them exclusive",
+    "description": "Группа переключателей · Radio button group",
     "body": [
-      "f.${1:rbSmall} = goforms.NewRadioButton(\"${2:Small}\")",
-      "f.${1:rbSmall}.SetBounds(${3:16}, ${4:16}, 96, 28)",
-      "f.AddControl(f.${1:rbSmall})",
+      "${9:mf}.${1:rbSmall} = goforms.NewRadioButton(\"${2:Small}\")",
+      "${9:mf}.${1:rbSmall}.SetBounds(${3:16}, ${4:16}, 96, 28)",
+      "${9:mf}.AddControl(${9:mf}.${1:rbSmall})",
       "",
-      "f.${5:rbLarge} = goforms.NewRadioButton(\"${6:Large}\")",
-      "f.${5:rbLarge}.SetBounds(${3:16}, ${7:52}, 96, 28)",
-      "f.AddControl(f.${5:rbLarge})",
+      "${9:mf}.${5:rbLarge} = goforms.NewRadioButton(\"${6:Large}\")",
+      "${9:mf}.${5:rbLarge}.SetBounds(${3:16}, ${7:52}, 96, 28)",
+      "${9:mf}.AddControl(${9:mf}.${5:rbLarge})",
       "",
-      "// Without a group they are independent check marks.",
-      "f.${8:sizeGroup} = goforms.NewRadioButtonGroup()",
-      "f.${8:sizeGroup}.Add(f.${1:rbSmall})",
-      "f.${8:sizeGroup}.Add(f.${5:rbLarge})$0"
+      "${9:mf}.${8:sizeGroup} = goforms.NewRadioButtonGroup()",
+      "${9:mf}.${8:sizeGroup}.Add(${9:mf}.${1:rbSmall})",
+      "${9:mf}.${8:sizeGroup}.Add(${9:mf}.${5:rbLarge})$0"
     ]
   },
   "ComboBox": {
     "prefix": "gfcombo",
-    "description": "ComboBox with items",
+    "description": "Раскрывающийся список · Drop-down list",
     "body": [
-      "f.${1:cboCountry} = goforms.NewComboBox(${2:\"Germany\", \"Japan\", \"Norway\"})",
-      "f.${1:cboCountry}.SetBounds(${3:16}, ${4:16}, ${5:200}, ${6:30})",
-      "f.${1:cboCountry}.SelectedIndexChanged.Handle(f.${1:cboCountry}_SelectedIndexChanged)",
-      "f.${7:AddControl}(f.${1:cboCountry})$0"
+      "${8:mf}.${1:cboCountry} = goforms.NewComboBox(${2:\"Germany\", \"Japan\", \"Norway\"})",
+      "${8:mf}.${1:cboCountry}.SetBounds(${3:16}, ${4:16}, ${5:200}, ${6:30})",
+      "${8:mf}.${1:cboCountry}.SelectedIndexChanged.Handle(${8:mf}.${1:cboCountry}_SelectedIndexChanged)",
+      "${8:mf}.${7:AddControl}(${8:mf}.${1:cboCountry})$0"
     ]
   },
   "ListBox": {
     "prefix": "gflistbox",
-    "description": "ListBox with items",
+    "description": "Список с выбором · Selection list",
     "body": [
-      "f.${1:lstItems} = goforms.NewListBox(${2:\"Apple\", \"Banana\", \"Cherry\"})",
-      "f.${1:lstItems}.SetBounds(${3:16}, ${4:16}, ${5:200}, ${6:160})",
-      "f.${1:lstItems}.SelectedIndexChanged.Handle(f.${1:lstItems}_SelectedIndexChanged)",
-      "f.${7:AddControl}(f.${1:lstItems})$0"
+      "${8:mf}.${1:lstItems} = goforms.NewListBox(${2:\"Apple\", \"Banana\", \"Cherry\"})",
+      "${8:mf}.${1:lstItems}.SetBounds(${3:16}, ${4:16}, ${5:200}, ${6:160})",
+      "${8:mf}.${1:lstItems}.SelectedIndexChanged.Handle(${8:mf}.${1:lstItems}_SelectedIndexChanged)",
+      "${8:mf}.${7:AddControl}(${8:mf}.${1:lstItems})$0"
     ]
   },
   "DataGridView": {
     "prefix": "gfgrid",
-    "description": "DataGridView with columns and a row",
+    "description": "Таблица со столбцами и строкой · Grid with columns and a row",
     "body": [
-      "f.${1:grid} = goforms.NewDataGridView(${2:\"Order\", \"Customer\", \"Total\"})",
-      "f.${1:grid}.SetBounds(${3:16}, ${4:16}, ${5:600}, ${6:300})",
-      "f.${1:grid}.AddRow(${7:\"1001\", \"Acme Corp\", \"$1,240.00\"})",
-      "f.${1:grid}.SelectionChanged.Handle(f.${1:grid}_SelectionChanged)",
-      "f.${8:AddControl}(f.${1:grid})$0"
+      "${9:mf}.${1:grid} = goforms.NewDataGridView(${2:\"Order\", \"Customer\", \"Total\"})",
+      "${9:mf}.${1:grid}.SetBounds(${3:16}, ${4:16}, ${5:600}, ${6:300})",
+      "${9:mf}.${1:grid}.AddRow(${7:\"1001\", \"Acme Corp\", \"1240.00\"})",
+      "${9:mf}.${1:grid}.SelectionChanged.Handle(${9:mf}.${1:grid}_SelectionChanged)",
+      "${9:mf}.${8:AddControl}(${9:mf}.${1:grid})$0"
     ]
   },
   "TreeView": {
     "prefix": "gftree",
-    "description": "TreeView with a root node",
+    "description": "Дерево с корневым узлом · Tree with a root node",
     "body": [
-      "f.${1:tree} = goforms.NewTreeView()",
-      "f.${1:tree}.SetBounds(${2:16}, ${3:16}, ${4:240}, ${5:300})",
-      "${6:root} := f.${1:tree}.AddNode(nil, \"${7:Project}\")",
-      "f.${1:tree}.AddNode(${6:root}, \"${8:main.go}\")",
-      "f.${9:AddControl}(f.${1:tree})$0"
+      "${10:mf}.${1:tree} = goforms.NewTreeView()",
+      "${10:mf}.${1:tree}.SetBounds(${2:16}, ${3:16}, ${4:240}, ${5:300})",
+      "${6:root} := ${10:mf}.${1:tree}.AddNode(nil, \"${7:Project}\")",
+      "${10:mf}.${1:tree}.AddNode(${6:root}, \"${8:main.go}\")",
+      "${10:mf}.${9:AddControl}(${10:mf}.${1:tree})$0"
     ]
   },
   "GroupBox": {
     "prefix": "gfgroupbox",
-    "description": "GroupBox, and a control placed inside it",
+    "description": "Группа с дочерним элементом · Group box with a child control",
     "body": [
-      "f.${1:grpChoices} = goforms.NewGroupBox(\"${2:Choices}\", ${3:300}, ${4:200})",
-      "f.${1:grpChoices}.SetBounds(${5:16}, ${6:16}, ${3:300}, ${4:200})",
-      "f.AddControl(f.${1:grpChoices})",
+      "${9:mf}.${1:grpChoices} = goforms.NewGroupBox(\"${2:Choices}\", ${3:300}, ${4:200})",
+      "${9:mf}.${1:grpChoices}.SetBounds(${5:16}, ${6:16}, ${3:300}, ${4:200})",
+      "${9:mf}.AddControl(${9:mf}.${1:grpChoices})",
       "",
-      "// Children are added to the container, not to the form: bounds inside a",
-      "// container are relative to it.",
-      "f.${7:chkOne} = goforms.NewCheckBox(\"${8:First}\")",
-      "f.${7:chkOne}.SetBounds(16, 32, 200, 26)",
-      "f.${1:grpChoices}.AddControl(f.${7:chkOne})$0"
+      "${9:mf}.${7:chkOne} = goforms.NewCheckBox(\"${8:First}\")",
+      "${9:mf}.${7:chkOne}.SetBounds(16, 32, 200, 26)",
+      "${9:mf}.${1:grpChoices}.AddControl(${9:mf}.${7:chkOne})$0"
     ]
   },
   "Panel": {
     "prefix": "gfpanel",
-    "description": "Panel",
+    "description": "Панель для элементов · Panel container",
     "body": [
-      "f.${1:panel} = goforms.NewPanel(${2:300}, ${3:200})",
-      "f.${1:panel}.SetBounds(${4:16}, ${5:16}, ${2:300}, ${3:200})",
-      "f.${6:AddControl}(f.${1:panel})$0"
+      "${7:mf}.${1:panel} = goforms.NewPanel(${2:300}, ${3:200})",
+      "${7:mf}.${1:panel}.SetBounds(${4:16}, ${5:16}, ${2:300}, ${3:200})",
+      "${7:mf}.${6:AddControl}(${7:mf}.${1:panel})$0"
     ]
   },
   "TabControl": {
     "prefix": "gftabs",
-    "description": "TabControl with two pages",
+    "description": "Две вкладки с содержимым · Two tab pages with content",
     "body": [
-      "f.${1:tabs} = goforms.NewTabControl(${2:400}, ${3:300})",
-      "f.${1:tabs}.SetBounds(${4:16}, ${5:16}, ${2:400}, ${3:300})",
-      "${6:general} := f.${1:tabs}.AddTab(\"${7:General}\")",
-      "f.${1:tabs}.AddTab(\"${8:About}\")",
-      "f.AddControl(f.${1:tabs})",
+      "${11:mf}.${1:tabs} = goforms.NewTabControl(${2:400}, ${3:300})",
+      "${11:mf}.${1:tabs}.SetBounds(${4:16}, ${5:16}, ${2:400}, ${3:300})",
+      "${6:general} := ${11:mf}.${1:tabs}.AddTab(\"${7:General}\")",
+      "${11:mf}.${1:tabs}.AddTab(\"${8:About}\")",
+      "${11:mf}.AddControl(${11:mf}.${1:tabs})",
       "",
-      "// A page is a container like any other.",
-      "f.${9:lblOnTab} = goforms.NewLabel(\"${10:On the first page}\")",
-      "f.${9:lblOnTab}.SetBounds(16, 16, 240, 24)",
-      "${6:general}.AddControl(f.${9:lblOnTab})$0"
+      "${11:mf}.${9:lblOnTab} = goforms.NewLabel(\"${10:On the first page}\")",
+      "${11:mf}.${9:lblOnTab}.SetBounds(16, 16, 240, 24)",
+      "${6:general}.AddControl(${11:mf}.${9:lblOnTab})$0"
     ]
   },
   "Anchor": {
     "prefix": "gfanchor",
-    "description": "Anchor a control so it survives a resize",
-    "body": "f.${1:txtName}.SetAnchor(goforms.AnchorTop | goforms.AnchorLeft | goforms.${2|AnchorRight,AnchorBottom|})$0"
+    "description": "Привязка к краям контейнера · Anchor to the container edges",
+    "body": "${3:mf}.${1:txtName}.SetAnchor(goforms.AnchorTop | goforms.AnchorLeft | goforms.${2|AnchorRight,AnchorBottom|})$0"
   },
   "Dock": {
     "prefix": "gfdock",
-    "description": "Dock a control to an edge",
-    "body": "f.${1:panel}.SetDock(goforms.${2|DockTop,DockBottom,DockLeft,DockRight,DockFill|})$0"
+    "description": "Стыковка с краем · Dock a control",
+    "body": "${3:mf}.${1:panel}.SetDock(goforms.${2|DockTop,DockBottom,DockLeft,DockRight,DockFill|})$0"
   },
   "MessageBox": {
     "prefix": "gfmsgbox",
-    "description": "A message box, which reports through a callback",
+    "description": "Подтверждение действия · Confirmation dialog",
     "body": [
-      "goforms.ShowMessageBox(f.Form,",
+      "goforms.ShowMessageBox(${6:mf}.Form,",
       "\t\"${1:Apply these changes?}\", \"${2:Confirm}\",",
       "\tgoforms.${3|MessageBoxYesNo,MessageBoxOK,MessageBoxOKCancel|}, goforms.${4|MessageBoxQuestion,MessageBoxInformation,MessageBoxWarning,MessageBoxError,MessageBoxNone|},",
       "\tfunc(r goforms.DialogResult) {",
@@ -259,9 +235,9 @@
   },
   "InputBox": {
     "prefix": "gfinputbox",
-    "description": "Ask for one line of text",
+    "description": "Диалог ввода строки · Text input dialog",
     "body": [
-      "goforms.ShowInputBox(f.Form, \"${1:Rename}\", \"${2:New name}\", func(text string, ok bool) {",
+      "goforms.ShowInputBox(${3:mf}.Form, \"${1:Rename}\", \"${2:New name}\", func(text string, ok bool) {",
       "\tif !ok {",
       "\t\treturn",
       "\t}",
@@ -271,38 +247,39 @@
   },
   "OpenFileDialog": {
     "prefix": "gfopenfile",
-    "description": "Open a file and read it - works in a browser too",
+    "description": "Открыть файл и прочитать текст · Open and read a text file",
     "body": [
       "dlg := goforms.NewOpenFileDialog()",
       "dlg.Filter = goforms.FileDialogFilter{",
       "\tDescription: \"${1:Text files}\",",
       "\tExtensions:  []string{\"${2:.txt}\"},",
       "}",
-      "dlg.Show(f.Form, func(path string, ok bool) {",
+      "dlg.Show(${4:mf}.Form, func(path string, ok bool) {",
       "\tif !ok {",
       "\t\treturn",
       "\t}",
-      "\t// ReadAll rather than os.Open: in a browser the file arrives as bytes",
-      "\t// with no path behind them.",
       "\tdata, err := dlg.ReadAll()",
       "\tif err != nil {",
+      "\t\t${4:mf}.SetText(err.Error())",
       "\t\treturn",
       "\t}",
+      "\t${4:mf}.${3:textBox1}.SetText(string(data))",
       "\t$0",
       "})"
     ]
   },
   "SaveFileDialog": {
     "prefix": "gfsavefile",
-    "description": "Ask where to save and write it",
+    "description": "Сохранить текст в файл · Save text to a file",
     "body": [
       "dlg := goforms.NewSaveFileDialog()",
       "dlg.DefaultFileName = \"${1:report.txt}\"",
-      "dlg.Show(f.Form, func(path string, ok bool) {",
+      "dlg.Show(${3:mf}.Form, func(path string, ok bool) {",
       "\tif !ok {",
       "\t\treturn",
       "\t}",
-      "\tif err := dlg.WriteAll([]byte(${2:body})); err != nil {",
+      "\tif err := dlg.WriteAll([]byte(${3:mf}.${2:textBox1}.Text())); err != nil {",
+      "\t\t${3:mf}.SetText(err.Error())",
       "\t\treturn",
       "\t}",
       "\t$0",
@@ -311,94 +288,84 @@
   },
   "Show a second form": {
     "prefix": "gfshow",
-    "description": "Open another form, modeless",
-    "body": [
-      "${1:settingsform}.New${2:SettingsForm}().Show()$0"
-    ]
+    "description": "Открыть вторую форму · Show another window",
+    "body": "${1:settingsform}.New${2:SettingsForm}().Show()$0"
   },
   "ShowDialog": {
     "prefix": "gfshowdialog",
-    "description": "Open a form modally and read its result",
+    "description": "Диалог с результатом · Async dialog and result",
     "body": [
-      "// ShowDialog blocks until the form closes, so it cannot run on the UI",
-      "// goroutine; fyne.Do hops back with the answer.",
-      "go func() {",
-      "\tdlg := ${1:aboutform}.New${2:AboutForm}()",
-      "\tif dlg.ShowDialog() == goforms.DialogOK {",
-      "\t\tfyne.Do(func() {",
-      "\t\t\t$0",
-      "\t\t})",
+      "dlg := ${1:aboutform}.New${2:AboutForm}()",
+      "dlg.ShowDialogAsync(func(result goforms.DialogResult) {",
+      "\tif result == goforms.DialogOK {",
+      "\t\t$0",
       "\t}",
-      "}()"
+      "})"
     ]
   },
   "Close with a result": {
     "prefix": "gfclose",
-    "description": "Close a dialog, reporting what the user chose",
-    "body": "f.CloseWithResult(goforms.${1|DialogOK,DialogCancel,DialogYes,DialogNo|})$0"
+    "description": "Закрыть диалог с ответом · Close a dialog with a result",
+    "body": "${2:mf}.CloseWithResult(goforms.${1|DialogOK,DialogCancel,DialogYes,DialogNo|})$0"
   },
   "MenuStrip": {
     "prefix": "gfmenu",
-    "description": "A menu bar with one menu and one item",
+    "description": "Главное меню · Menu bar",
     "body": [
       "${1:open} := goforms.NewMenuItem(\"${2:Open...}\")",
-      "${1:open}.Click.Handle(f.${3:mnuOpen}_Click)",
+      "${1:open}.Click.Handle(${5:mf}.${3:mnuOpen}_Click)",
       "file := goforms.NewTopMenu(\"${4:File}\", ${1:open})",
-      "f.SetMainMenu(goforms.NewMenuStrip(file))$0"
+      "${5:mf}.SetMainMenu(goforms.NewMenuStrip(file))$0"
     ]
   },
   "ToolStrip": {
     "prefix": "gftoolbar",
-    "description": "A toolbar docked to the top",
+    "description": "Панель команд · Toolbar",
     "body": [
-      "f.${1:toolStrip} = goforms.NewToolStrip()",
-      "f.${1:toolStrip}.SetBounds(0, 0, ${2:800}, 34)",
-      "f.${1:toolStrip}.SetAnchor(goforms.AnchorTop | goforms.AnchorLeft | goforms.AnchorRight)",
-      "f.${1:toolStrip}.AddButton(\"${3:New}\", f.${4:toolNew}_Click)",
-      "f.AddControl(f.${1:toolStrip})$0"
+      "${5:mf}.${1:toolStrip} = goforms.NewToolStrip()",
+      "${5:mf}.${1:toolStrip}.SetBounds(0, 0, ${2:800}, 34)",
+      "${5:mf}.${1:toolStrip}.SetAnchor(goforms.AnchorTop | goforms.AnchorLeft | goforms.AnchorRight)",
+      "${5:mf}.${1:toolStrip}.AddButton(\"${3:New}\", ${5:mf}.${4:toolNew}_Click)",
+      "${5:mf}.AddControl(${5:mf}.${1:toolStrip})$0"
     ]
   },
   "StatusStrip": {
     "prefix": "gfstatusbar",
-    "description": "A status bar docked to the bottom",
+    "description": "Строка состояния · Status bar",
     "body": [
-      "f.${1:statusStrip} = goforms.NewStatusStrip(${2:800}, 26)",
-      "f.${1:statusStrip}.SetDock(goforms.DockBottom)",
-      "// A status bar is made of panels; the first one is the message area.",
-      "f.${3:statusText} = f.${1:statusStrip}.AddPanel(\"${4:Ready}\")",
-      "f.AddControl(f.${1:statusStrip})$0"
+      "${5:mf}.${1:statusStrip} = goforms.NewStatusStrip(${2:800}, 26)",
+      "${5:mf}.${1:statusStrip}.SetDock(goforms.DockBottom)",
+      "${5:mf}.${3:statusText} = ${5:mf}.${1:statusStrip}.AddPanel(\"${4:Ready}\")",
+      "${5:mf}.AddControl(${5:mf}.${1:statusStrip})$0"
     ]
   },
   "Context menu": {
     "prefix": "gfcontextmenu",
-    "description": "A right-click menu on a control",
+    "description": "Контекстное меню · Context menu",
     "body": [
       "${1:del} := goforms.NewMenuItem(\"${2:Delete}\")",
       "${1:del}.Click.Handle(func(sender any, e goforms.EventArgs) {",
       "\t$0",
       "})",
-      "f.${3:lstItems}.SetContextMenu(goforms.NewContextMenu(${1:del}))"
+      "${4:mf}.${3:lstItems}.SetContextMenu(goforms.NewContextMenu(${1:del}))"
     ]
   },
   "Timer": {
     "prefix": "gftimer",
-    "description": "A repeating timer",
+    "description": "Таймер с остановкой при закрытии · Timer with cleanup on close",
     "body": [
-      "f.${1:timer} = goforms.NewTimer(${2:1000}) // milliseconds",
-      "f.${1:timer}.Tick.Handle(func(sender any, e goforms.EventArgs) {",
+      "${3:mf}.${1:timer} = goforms.NewTimer(${2:1000})",
+      "${3:mf}.${1:timer}.Tick.Handle(func(sender any, e goforms.EventArgs) {",
       "\t$0",
       "})",
-      "f.${1:timer}.Start()"
+      "${3:mf}.${1:timer}.Start()",
+      "${3:mf}.Closed.Handle(func(any, goforms.EventArgs) { ${3:mf}.${1:timer}.Stop() })"
     ]
   },
   "Theme": {
     "prefix": "gftheme",
-    "description": "The theme literal a styles file holds",
+    "description": "Тема приложения · Application theme",
     "body": [
-      "// Theme is this application's look, applied in main.go before any form is",
-      "// created. Every field left out keeps the toolkit's default for that",
-      "// property, which is what lets a theme change one colour without",
-      "// restating the others.",
       "func Theme() goforms.Theme {",
       "\treturn goforms.Theme{",
       "\t\tName:       \"${1:Dark}\",",
@@ -412,24 +379,107 @@
   },
   "Form Load handler": {
     "prefix": "gfload",
-    "description": "The Load handler, where a form fills itself in",
+    "description": "Обработчик загрузки формы · Form Load handler",
     "body": [
-      "// ${1:MainForm}_Load runs once, the first time the form is shown.",
-      "func (f *${1:MainForm}) ${1:MainForm}_Load(sender any, e goforms.EventArgs) {",
+      "func (${2:mf} *${1:MainForm}) ${1:MainForm}_Load(sender any, e goforms.EventArgs) {",
       "\t$0",
       "}"
     ]
   },
   "Closing handler": {
     "prefix": "gfclosing",
-    "description": "Closing, which can cancel the close",
+    "description": "Отменить закрытие формы · Cancel form closing",
     "body": [
-      "f.Closing.Handle(func(sender any, e *goforms.CancelEventArgs) {",
+      "${2:mf}.Closing.Handle(func(sender any, e *goforms.CancelEventArgs) {",
       "\tif ${1:unsaved} {",
       "\t\te.Cancel = true",
       "\t}",
       "\t$0",
       "})"
     ]
+  },
+  "Click handler": {
+    "prefix": "gfclick",
+    "body": [
+      "${2:mf}.${1:button1}.Click.Handle(func(sender any, e goforms.MouseEventArgs) {",
+      "\t$0",
+      "})"
+    ],
+    "description": "Обработчик нажатия на месте · Inline Click handler"
+  },
+  "AcceptButton": {
+    "prefix": "gfaccept",
+    "body": "${2:mf}.SetAcceptButton(${2:mf}.${1:btnOK})$0",
+    "description": "Кнопка для Enter · Default Enter button"
+  },
+  "CancelButton": {
+    "prefix": "gfcancel",
+    "body": "${2:mf}.SetCancelButton(${2:mf}.${1:btnCancel})$0",
+    "description": "Кнопка для Esc · Escape button"
+  },
+  "KeyPreview": {
+    "prefix": "gfpreview",
+    "body": [
+      "${2:mf}.SetKeyPreview(true)",
+      "${2:mf}.PreviewKeyDown.Handle(func(sender any, e *goforms.KeyEventArgs) {",
+      "\tif e.KeyCode == \"${1:F2}\" {",
+      "\t\te.Handled = true",
+      "\t\t$0",
+      "\t}",
+      "})"
+    ],
+    "description": "Перехватить клавишу до элемента · Preview a key on the form"
+  },
+  "Grid AddRows": {
+    "prefix": "gfrows",
+    "body": "${3:mf}.${1:grid}.AddRows(${2:rows}...)$0",
+    "description": "Добавить строки пакетом · Append rows in a batch"
+  },
+  "Grid update": {
+    "prefix": "gfbatch",
+    "body": [
+      "${2:mf}.${1:grid}.BeginUpdate()",
+      "defer ${2:mf}.${1:grid}.EndUpdate()",
+      "$0"
+    ],
+    "description": "Обновить таблицу за один проход · Batch a grid update"
+  },
+  "Data binding": {
+    "prefix": "gfbind",
+    "body": [
+      "if err := ${5:mf}.${1:bindingSource1}.Bind(${5:mf}.${2:textBox1}, \"${3:Text}\", \"${4:Name}\"); err != nil {",
+      "\t${5:mf}.SetText(err.Error())",
+      "\treturn",
+      "}$0"
+    ],
+    "description": "Привязать поле к текущей записи · Bind the current record to a field"
+  },
+  "BeginInvoke": {
+    "prefix": "gfinvoke",
+    "body": [
+      "${1:mf}.BeginInvoke(func() {",
+      "\t$0",
+      "})"
+    ],
+    "description": "Передать результат в интерфейс · Update the UI from a worker"
+  },
+  "SuspendLayout": {
+    "prefix": "gflayout",
+    "body": [
+      "${1:mf}.SuspendLayout()",
+      "defer ${1:mf}.ResumeLayout()",
+      "$0"
+    ],
+    "description": "Отложить пересчёт расположения · Batch layout changes"
+  },
+  "Binding error": {
+    "prefix": "gfdataerror",
+    "body": [
+      "${3:mf}.${1:bindingSource1}.DataError.Handle(func(sender any, e goforms.BindingErrorEventArgs) {",
+      "\t${3:mf}.${2:lblError}.SetText(e.Err.Error())",
+      "\t$0",
+      "})"
+    ],
+    "description": "Показать ошибку привязки · Handle a data binding error"
   }
 }
